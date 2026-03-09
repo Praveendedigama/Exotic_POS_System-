@@ -57,6 +57,42 @@ const BatchSchema = new mongoose.Schema({
 
 const Batch = mongoose.model('Batch', BatchSchema);
 
+// --- STOCK UPDATE REQUEST SCHEMA ---
+const StockUpdateRequestSchema = new mongoose.Schema({
+  productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
+  productName: { type: String, required: true },
+  colorName: { type: String, required: true },
+  requestedBy: { type: String, required: true }, // Staff username
+  requestType: { type: String, enum: ['add', 'subtract'], required: true },
+  quantity: { type: Number, required: true },
+  currentStock: { type: Number, required: true }, // Snapshot at request time
+  newStock: { type: Number, required: true }, // Calculated value
+  reason: { type: String, required: true },
+  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+  reviewedAt: Date,
+  reviewedBy: String // Admin username
+}, { timestamps: true });
+
+const StockUpdateRequest = mongoose.model('StockUpdateRequest', StockUpdateRequestSchema);
+
+// --- TRANSACTION DELETION REQUEST SCHEMA ---
+const DeletionRequestSchema = new mongoose.Schema({
+  transactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction', required: true },
+  customerName: { type: String, required: true },
+  transactionDate: { type: String, required: true },
+  totalAmount: { type: Number, required: true },
+  paidAmount: { type: Number, required: true },
+  items: { type: Array, required: true }, // Snapshot of items for stock reversal
+  requestedBy: { type: String, required: true }, // Staff/Admin username
+  reason: { type: String, required: true },
+  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+  reviewedAt: Date,
+  reviewedBy: String, // Admin username
+  stockReversalApplied: { type: Boolean, default: false }
+}, { timestamps: true });
+
+const DeletionRequest = mongoose.model('DeletionRequest', DeletionRequestSchema);
+
 const Transaction = mongoose.model('Transaction', TransactionSchema);
 
 // --- USER SCHEMA ---
@@ -131,10 +167,227 @@ app.delete('/api/products/:id', async (req, res) => {
   }
 });
 
+// --- TRANSACTION DELETION REQUEST ROUTES ---
+
+// 1. Create Deletion Request (Staff/Admin)
+app.post('/api/deletion-requests', async (req, res) => {
+  try {
+    const { transactionId, requestedBy, reason } = req.body;
+
+    if (!transactionId || !requestedBy || !reason) {
+      return res.status(400).json({ error: "All fields are required" });
+    }
+
+    // Get transaction data
+    const transaction = await Transaction.findById(transactionId);
+    if (!transaction) {
+      return res.status(404).json({ error: "Transaction not found" });
+    }
+
+    if (transaction.isDeleted) {
+      return res.status(400).json({ error: "Transaction already deleted" });
+    }
+
+    // Create deletion request with transaction snapshot
+    const newRequest = new DeletionRequest({
+      transactionId,
+      customerName: transaction.customerName,
+      transactionDate: transaction.date,
+      totalAmount: transaction.totalAmount,
+      paidAmount: transaction.paidAmount || 0,
+      items: transaction.items,
+      requestedBy,
+      reason,
+      status: 'pending'
+    });
+
+    await newRequest.save();
+    res.json({ message: "Deletion request submitted successfully", request: newRequest });
+
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Get All Pending Deletion Requests (Admin)
+app.get('/api/deletion-requests/pending', async (req, res) => {
+  try {
+    const pendingRequests = await DeletionRequest.find({ status: 'pending' })
+      .sort({ createdAt: -1 });
+    res.json(pendingRequests);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2.5. Get Staff's Own Deletion Requests (All statuses)
+app.get('/api/deletion-requests/my/:username', async (req, res) => {
+  try {
+    const { username } = req.params;
+    const myRequests = await DeletionRequest.find({ requestedBy: username })
+      .sort({ createdAt: -1 })
+      .limit(20); // Last 20 requests
+    res.json(myRequests);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 3. Get Deletion Requests Count (For Badge)
+app.get('/api/deletion-requests/count', async (req, res) => {
+  try {
+    const count = await DeletionRequest.countDocuments({ status: 'pending' });
+    res.json({ count });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Approve Deletion Request with Stock Reversal (Admin)
+app.put('/api/deletion-requests/:id/approve', async (req, res) => {
+  try {
+    const { reviewedBy } = req.body;
+    const requestId = req.params.id;
+
+    const request = await DeletionRequest.findById(requestId);
+    if (!request) {
+      return res.status(404).json({ error: "Request not found" });
+    }
+
+    if (request.status !== 'pending') {
+      return res.status(400).json({ error: "Request already processed" });
+    }
+
+    // Get the transaction
+    const transaction = await Transaction.findById(request.transactionId);
+    if (!transaction) {
+      return res.status(404).json({ error: "Transaction not found" });
+    }
+
+    // === CRITICAL: STOCK REVERSAL LOGIC ===
+    // Return items back to inventory
+    const stockUpdates = [];
+    for (const item of request.items) {
+      const product = await Product.findById(item.productId);
+      if (product) {
+        const quantity = parseInt(item.quantity || item.qty || 0);
+        product.stockCount += quantity;
+        await product.save();
+        stockUpdates.push({
+          productId: item.productId,
+          colorName: item.colorName,
+          quantityReturned: quantity,
+          newStock: product.stockCount
+        });
+      }
+    }
+
+    // === FINANCIAL REVERSAL: Update Current Batch ===
+    // Find the most recent active batch (not archived)
+    const activeBatch = await Batch.findOne({ }).sort({ createdAt: -1 }).limit(1);
+    
+    if (activeBatch) {
+      // Subtract from batch totals
+      activeBatch.totalSales -= request.totalAmount;
+      activeBatch.totalCollected -= request.paidAmount;
+      
+      const balance = request.totalAmount - request.paidAmount;
+      if (balance > 0) {
+        activeBatch.totalDue -= balance;
+      }
+
+      // Update transaction count
+      activeBatch.transactionCount = Math.max(0, activeBatch.transactionCount - 1);
+
+      // Update items summary (subtract quantities)
+      for (const item of request.items) {
+        const colorName = item.colorName || 'Unknown';
+        const qty = parseInt(item.quantity || item.qty || 0);
+        
+        if (activeBatch.itemsSummary[colorName]) {
+          activeBatch.itemsSummary[colorName] -= qty;
+          if (activeBatch.itemsSummary[colorName] <= 0) {
+            delete activeBatch.itemsSummary[colorName];
+          }
+        }
+      }
+
+      // Update customer debts if applicable
+      if (balance > 0) {
+        const debtIndex = activeBatch.customerDebts.findIndex(
+          d => d.customerName === request.customerName
+        );
+        
+        if (debtIndex !== -1) {
+          const debt = activeBatch.customerDebts[debtIndex];
+          debt.totalAmount -= request.totalAmount;
+          debt.paidAmount -= request.paidAmount;
+          debt.balance -= balance;
+          
+          // Remove if fully cleared
+          if (debt.balance <= 0) {
+            activeBatch.customerDebts.splice(debtIndex, 1);
+          }
+        }
+      }
+
+      await activeBatch.save();
+    }
+
+    // Mark transaction as deleted
+    transaction.isDeleted = true;
+    await transaction.save();
+
+    // Update deletion request status
+    request.status = 'approved';
+    request.reviewedAt = new Date();
+    request.reviewedBy = reviewedBy || 'Admin';
+    request.stockReversalApplied = true;
+    await request.save();
+
+    res.json({ 
+      message: "Deletion approved. Stock reversed and batch updated.", 
+      request,
+      stockUpdates,
+      batchUpdated: !!activeBatch
+    });
+
+  } catch (err) {
+    console.error("Approval error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Reject Deletion Request (Admin)
+app.put('/api/deletion-requests/:id/reject', async (req, res) => {
+  try {
+    const { reviewedBy } = req.body;
+    const requestId = req.params.id;
+
+    const request = await DeletionRequest.findById(requestId);
+    if (!request) {
+      return res.status(404).json({ error: "Request not found" });
+    }
+
+    if (request.status !== 'pending') {
+      return res.status(400).json({ error: "Request already processed" });
+    }
+
+    request.status = 'rejected';
+    request.reviewedAt = new Date();
+    request.reviewedBy = reviewedBy || 'Admin';
+    await request.save();
+
+    res.json({ message: "Deletion request rejected", request });
+
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. Direct Delete (Legacy - kept for backward compatibility, but should use request system)
 app.put('/api/transactions/:id/delete', async (req, res) => {
     try {
-        // Find and mark as deleted (Soft Delete)
-        // Stock එක ආපහු Reverse කරන්නේ නෑ (Return Feature එකක් නෙවෙයි නිසා)
         const transaction = await Transaction.findByIdAndUpdate(
             req.params.id, 
             { isDeleted: true }, 
@@ -280,6 +533,73 @@ app.post('/api/batches/end', async (req, res) => {
   }
 });
 
+// Get Single Batch by ID
+app.get('/api/batches/:id', async (req, res) => {
+  try {
+    const batch = await Batch.findById(req.params.id);
+    if (!batch) {
+      return res.status(404).json({ error: "Batch not found" });
+    }
+    res.json(batch);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Settle Partial Debt for a Customer in a Batch
+app.post('/api/batches/:id/settle', async (req, res) => {
+  try {
+    const { customerName, amount } = req.body;
+    const batchId = req.params.id;
+
+    if (!customerName || !amount || amount <= 0) {
+      return res.status(400).json({ error: "Invalid customer name or amount" });
+    }
+
+    const batch = await Batch.findById(batchId);
+    if (!batch) {
+      return res.status(404).json({ error: "Batch not found" });
+    }
+
+    // Find the customer debt
+    const debtIndex = batch.customerDebts.findIndex(d => d.customerName === customerName);
+    if (debtIndex === -1) {
+      return res.status(404).json({ error: "Customer debt not found" });
+    }
+
+    const debt = batch.customerDebts[debtIndex];
+    
+    // Validate amount
+    if (amount > debt.balance) {
+      return res.status(400).json({ error: "Amount exceeds debt balance" });
+    }
+
+    // Update debt
+    debt.paidAmount += amount;
+    debt.balance -= amount;
+
+    // If fully paid, remove from debts array
+    if (debt.balance === 0) {
+      batch.customerDebts.splice(debtIndex, 1);
+    }
+
+    // Update batch totals
+    batch.totalCollected += amount;
+    batch.totalDue -= amount;
+
+    await batch.save();
+
+    res.json({ 
+      message: "Payment settled successfully", 
+      batch,
+      remainingBalance: debt.balance 
+    });
+
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 2. Transactions (GET, POST)
 app.get('/api/sales', async (req, res) => {
   const sales = await Transaction.find().sort({ createdAt: -1 });
@@ -303,6 +623,163 @@ app.post('/api/transactions', async (req, res) => {
       );
     }
     res.status(201).json(newTransaction);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- STOCK UPDATE REQUEST ROUTES ---
+
+// 1. Create Stock Update Request (Staff)
+app.post('/api/stock-requests', async (req, res) => {
+  try {
+    const { productId, requestedBy, requestType, quantity, reason } = req.body;
+
+    if (!productId || !requestedBy || !requestType || !quantity || !reason) {
+      return res.status(400).json({ error: "All fields are required" });
+    }
+
+    // Get current product data
+    const product = await Product.findById(productId);
+    if (!product) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+
+    // Calculate new stock
+    const currentStock = product.stockCount;
+    let newStock;
+    
+    if (requestType === 'add') {
+      newStock = currentStock + parseInt(quantity);
+    } else if (requestType === 'subtract') {
+      newStock = currentStock - parseInt(quantity);
+      if (newStock < 0) {
+        return res.status(400).json({ error: "Cannot subtract more than current stock" });
+      }
+    } else {
+      return res.status(400).json({ error: "Invalid request type" });
+    }
+
+    // Create request
+    const newRequest = new StockUpdateRequest({
+      productId,
+      productName: product.colorName,
+      colorName: product.colorName,
+      requestedBy,
+      requestType,
+      quantity: parseInt(quantity),
+      currentStock,
+      newStock,
+      reason,
+      status: 'pending'
+    });
+
+    await newRequest.save();
+    res.json({ message: "Stock update request submitted successfully", request: newRequest });
+
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Get All Pending Requests (Admin)
+app.get('/api/stock-requests/pending', async (req, res) => {
+  try {
+    const pendingRequests = await StockUpdateRequest.find({ status: 'pending' })
+      .sort({ createdAt: -1 });
+    res.json(pendingRequests);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2.5. Get Staff's Own Requests (All statuses)
+app.get('/api/stock-requests/my/:username', async (req, res) => {
+  try {
+    const { username } = req.params;
+    const myRequests = await StockUpdateRequest.find({ requestedBy: username })
+      .sort({ createdAt: -1 })
+      .limit(20); // Last 20 requests
+    res.json(myRequests);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 3. Get Pending Requests Count (For Badge)
+app.get('/api/stock-requests/count', async (req, res) => {
+  try {
+    const count = await StockUpdateRequest.countDocuments({ status: 'pending' });
+    res.json({ count });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Approve Stock Update Request (Admin)
+app.put('/api/stock-requests/:id/approve', async (req, res) => {
+  try {
+    const { reviewedBy } = req.body;
+    const requestId = req.params.id;
+
+    const request = await StockUpdateRequest.findById(requestId);
+    if (!request) {
+      return res.status(404).json({ error: "Request not found" });
+    }
+
+    if (request.status !== 'pending') {
+      return res.status(400).json({ error: "Request already processed" });
+    }
+
+    // Update product stock
+    const product = await Product.findById(request.productId);
+    if (!product) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+
+    product.stockCount = request.newStock;
+    await product.save();
+
+    // Update request status
+    request.status = 'approved';
+    request.reviewedAt = new Date();
+    request.reviewedBy = reviewedBy || 'Admin';
+    await request.save();
+
+    res.json({ 
+      message: "Stock update approved and applied", 
+      request, 
+      updatedProduct: product 
+    });
+
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Reject Stock Update Request (Admin)
+app.put('/api/stock-requests/:id/reject', async (req, res) => {
+  try {
+    const { reviewedBy } = req.body;
+    const requestId = req.params.id;
+
+    const request = await StockUpdateRequest.findById(requestId);
+    if (!request) {
+      return res.status(404).json({ error: "Request not found" });
+    }
+
+    if (request.status !== 'pending') {
+      return res.status(400).json({ error: "Request already processed" });
+    }
+
+    // Update request status
+    request.status = 'rejected';
+    request.reviewedAt = new Date();
+    request.reviewedBy = reviewedBy || 'Admin';
+    await request.save();
+
+    res.json({ message: "Stock update request rejected", request });
+
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
