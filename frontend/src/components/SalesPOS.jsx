@@ -1,57 +1,57 @@
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import axios from 'axios';
-import { Save, Plus, Minus, X } from 'lucide-react';
+import { Save, Plus, Minus, X, Search, ShoppingBag, Check, Trash2 } from 'lucide-react';
+import { getColor } from '../utils/colors';
+import { useToast } from './ui/Feedback';
 
 const SalesPOS = ({ products, fetchData, API_URL }) => {
+  const toast = useToast();
   const [customer, setCustomer] = useState('');
   const [note, setNote] = useState('');
-  const [cart, setCart] = useState([]); 
-  
+  const [cart, setCart] = useState([]);
+  const [search, setSearch] = useState('');
+
   const [selectedProduct, setSelectedProduct] = useState(null);
   const [qty, setQty] = useState(1);
   const [paidAmount, setPaidAmount] = useState('');
-  
+
   // Bottom Sheet State
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
 
-  const getColor = (name) => {
-    const n = name?.toLowerCase() || '';
-    if (n.includes('blue') || n.includes('white')) return '#3b82f6';
-    if (n.includes('red')) return '#ef4444';
-    if (n.includes('yellow')) return '#eab308';
-    if (n.includes('green')) return '#22c55e';
-    if (n.includes('black')) return '#1f2937';
-    if (n.includes('purple')) return '#9333ea';
-    return '#94a3b8';
-  };
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter((p) => p.colorName?.toLowerCase().includes(q));
+  }, [products, search]);
 
   const addToCart = () => {
-    if (!selectedProduct) return alert("Please select a product!");
-    if (qty <= 0) return alert("Quantity must be at least 1");
-    
-    const existingItem = cart.find(item => item.productId === selectedProduct._id);
+    if (!selectedProduct) return toast.warning('Please select a product first');
+    if (qty <= 0) return toast.warning('Quantity must be at least 1');
+
+    const existingItem = cart.find((item) => item.productId === selectedProduct._id);
     const currentCartQty = existingItem ? existingItem.qty : 0;
-    
-    if ((currentCartQty + qty) > selectedProduct.stockCount) {
-      return alert(`Only ${selectedProduct.stockCount} items available.`);
+
+    if (currentCartQty + qty > selectedProduct.stockCount) {
+      return toast.error(`Only ${selectedProduct.stockCount} units of ${selectedProduct.colorName} available`);
     }
 
     if (existingItem) {
-      setCart(cart.map(item => item.productId === selectedProduct._id ? { ...item, qty: item.qty + qty } : item));
+      setCart(cart.map((item) => (item.productId === selectedProduct._id ? { ...item, qty: item.qty + qty } : item)));
     } else {
-      setCart([...cart, { 
-        productId: selectedProduct._id, 
-        colorName: selectedProduct.colorName,
-        price: selectedProduct.unitPrice, 
-        qty: qty 
-      }]);
+      setCart([
+        ...cart,
+        {
+          productId: selectedProduct._id,
+          colorName: selectedProduct.colorName,
+          price: selectedProduct.unitPrice,
+          qty: qty,
+        },
+      ]);
     }
-    
+
+    toast.success(`${qty} × ${selectedProduct.colorName} added to bill`);
     setQty(1);
     setSelectedProduct(null);
-    
-    // ✅ Automatically open bottom sheet after adding item
-    setIsCheckoutOpen(true);
   };
 
   const removeFromCart = (index) => {
@@ -63,168 +63,184 @@ const SalesPOS = ({ products, fetchData, API_URL }) => {
       removeFromCart(index);
       return;
     }
-    
+
     const item = cart[index];
-    const product = products.find(p => p._id === item.productId);
-    
+    const product = products.find((p) => p._id === item.productId);
+
     if (newQty > product.stockCount) {
-      alert(`Only ${product.stockCount} items available.`);
+      toast.error(`Only ${product.stockCount} units available`);
       return;
     }
-    
-    setCart(cart.map((item, i) => i === index ? { ...item, qty: newQty } : item));
+
+    setCart(cart.map((item, i) => (i === index ? { ...item, qty: newQty } : item)));
   };
 
   const handleCheckout = async () => {
-    if (!customer) return alert("Customer Name Required");
-    if (cart.length === 0) return alert("Cart is empty!");
+    if (!customer.trim()) return toast.warning('Customer name is required');
+    if (cart.length === 0) return toast.warning('Cart is empty');
 
-    const total = cart.reduce((s, i) => s + (i.price * i.qty), 0);
+    const total = cart.reduce((s, i) => s + i.price * i.qty, 0);
     const paid = parseFloat(paidAmount) || 0;
-    
+
     let status = 'Paid';
     if (paid === 0) status = 'Credit';
     else if (paid < total) status = 'Partial';
 
     const payload = {
-      customerName: customer, 
-      date: new Date().toISOString().split('T')[0], 
-      status, 
-      totalAmount: total, 
+      customerName: customer,
+      date: new Date().toISOString().split('T')[0],
+      status,
+      totalAmount: total,
       paidAmount: paid,
       note: note,
-      items: cart.map(item => ({
+      items: cart.map((item) => ({
         productId: item.productId,
         colorName: item.colorName,
         price: item.price,
-        quantity: item.qty
-      }))
+        quantity: item.qty,
+      })),
     };
 
     try {
       await axios.post(`${API_URL}/transactions`, payload);
-      alert("Sale Completed! ✅");
+      toast.success('Sale completed successfully!', { title: 'Done ✅' });
       // Reset All
-      setCart([]); 
-      setCustomer(''); 
-      setPaidAmount(''); 
-      setNote(''); 
-      setSelectedProduct(null); 
+      setCart([]);
+      setCustomer('');
+      setPaidAmount('');
+      setNote('');
+      setSelectedProduct(null);
       setQty(1);
       setIsCheckoutOpen(false);
-      fetchData(); 
+      fetchData();
     } catch (error) {
-      alert("Sale Failed! Check connection.");
+      toast.error('Sale failed — check your connection and try again');
     }
   };
 
-  const total = cart.reduce((s, i) => s + (i.price * i.qty), 0);
+  const total = cart.reduce((s, i) => s + i.price * i.qty, 0);
   const balance = total - (parseFloat(paidAmount) || 0);
   const cartItemCount = cart.reduce((sum, item) => sum + item.qty, 0);
 
   return (
     <div className="relative h-full">
-      {/* MOBILE-FIRST LAYOUT */}
-      <div className="lg:grid lg:grid-cols-3 lg:gap-6 h-full">
-        
+      <div className="h-full lg:grid lg:grid-cols-3 lg:gap-6">
         {/* --- MAIN CONTENT (PRODUCTS) --- */}
-        <div className="lg:col-span-2 space-y-4 md:space-y-6">
-          
-          {/* Product Selection - Priority #1 on Mobile */}
-          <div className="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-gray-100">
-            <h2 className="text-lg md:text-xl font-bold mb-4 text-gray-800">Select Products</h2>
-            
-            {products.length === 0 ? (
-              <p className="text-gray-400 text-sm italic text-center py-8">No products in inventory.</p>
+        <div className="space-y-4 lg:col-span-2 lg:space-y-6">
+          {/* Product Selection */}
+          <div className="rounded-2xl border border-slate-100 bg-white p-4 shadow-card md:p-6">
+            <div className="mb-4 flex items-center justify-between gap-3">
+              <h2 className="text-lg font-bold text-slate-800 md:text-xl">Select Product</h2>
+              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-500">
+                {filteredProducts.length} items
+              </span>
+            </div>
+
+            {/* Search */}
+            <div className="relative mb-4">
+              <Search size={18} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search colours…"
+                className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-3 pl-11 pr-4 text-sm font-medium text-slate-700 outline-none transition-all focus:border-brand-400 focus:bg-white focus:ring-4 focus:ring-brand-100"
+              />
+            </div>
+
+            {filteredProducts.length === 0 ? (
+              <div className="py-12 text-center">
+                <ShoppingBag size={40} className="mx-auto mb-3 text-slate-300" />
+                <p className="text-sm font-medium text-slate-400">
+                  {products.length === 0 ? 'No products in inventory.' : 'No colours match your search.'}
+                </p>
+              </div>
             ) : (
-              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-4 gap-3 md:gap-4">
-                {products.map(p => (
-                  <button 
-                    key={p._id}
-                    onClick={() => { setSelectedProduct(p); setQty(1); }}
-                    disabled={p.stockCount <= 0}
-                    className={`relative group flex flex-col items-center gap-2 p-3 rounded-xl border-2 transition-all active:scale-95 min-h-[100px] md:min-h-[120px]
-                      ${selectedProduct?._id === p._id 
-                        ? 'border-blue-500 bg-blue-50 shadow-lg' 
-                        : 'border-gray-200 bg-white hover:border-blue-300 hover:shadow-md'
-                      }
-                      ${p.stockCount <= 0 ? 'opacity-40 cursor-not-allowed' : ''}
-                    `}
-                  >
-                    {/* Color Circle */}
-                    <div 
-                      className="w-12 h-12 md:w-14 md:h-14 rounded-full shadow-md flex items-center justify-center border-2 border-white ring-2 ring-gray-200" 
-                      style={{ backgroundColor: getColor(p.colorName) }}
+              <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 md:gap-4 lg:grid-cols-4">
+                {filteredProducts.map((p) => {
+                  const isSelected = selectedProduct?._id === p._id;
+                  const isOut = p.stockCount <= 0;
+                  return (
+                    <button
+                      key={p._id}
+                      onClick={() => {
+                        setSelectedProduct(p);
+                        setQty(1);
+                      }}
+                      disabled={isOut}
+                      className={`group relative flex min-h-[112px] flex-col items-center justify-center gap-2 rounded-2xl border-2 p-3 transition-all active:scale-95
+                        ${isSelected
+                          ? 'border-brand-500 bg-brand-50 shadow-float'
+                          : 'border-slate-100 bg-white hover:border-brand-200 hover:shadow-card'
+                        }
+                        ${isOut ? 'cursor-not-allowed opacity-40' : ''}
+                      `}
                     >
-                      <span className="text-[10px] md:text-xs text-white font-bold drop-shadow-md">
-                        {(p.unitPrice/1000).toFixed(1)}k
+                      {/* Selected check */}
+                      {isSelected && (
+                        <span className="absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full bg-brand-600 text-white shadow">
+                          <Check size={12} strokeWidth={3} />
+                        </span>
+                      )}
+
+                      {/* Stock badge */}
+                      <span
+                        className={`absolute right-2 top-2 rounded-full px-1.5 py-0.5 text-[10px] font-bold shadow-sm
+                          ${isOut ? 'bg-rose-500 text-white' : p.stockCount < 5 ? 'bg-amber-100 text-amber-700' : 'bg-slate-800 text-white'}
+                        `}
+                      >
+                        {isOut ? 'Out' : p.stockCount}
                       </span>
-                    </div>
-                    
-                    {/* Product Name */}
-                    <span className="text-xs md:text-sm font-bold text-gray-700 capitalize text-center leading-tight">
-                      {p.colorName}
-                    </span>
-                    
-                    {/* Stock Badge */}
-                    <span className={`absolute -top-1 -right-1 text-[10px] text-white px-2 py-0.5 rounded-full font-bold shadow-sm
-                      ${p.stockCount > 0 ? 'bg-gray-800' : 'bg-red-500'}
-                    `}>
-                      {p.stockCount}
-                    </span>
-                  </button>
-                ))}
+
+                      {/* Colour hero */}
+                      <span
+                        className="flex h-14 w-14 items-center justify-center rounded-2xl shadow-md ring-4 ring-white"
+                        style={{ backgroundColor: getColor(p.colorName) }}
+                      >
+                        <span className="text-xs font-extrabold text-white drop-shadow">
+                          {(p.unitPrice / 1000).toFixed(1)}k
+                        </span>
+                      </span>
+
+                      <span className="text-center text-xs font-bold capitalize leading-tight text-slate-700 md:text-sm">
+                        {p.colorName}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          {/* Quantity Selector - Shows when product selected */}
+          {/* Quantity Selector - DESKTOP inline */}
           {selectedProduct && (
-            <div className="bg-gradient-to-r from-blue-50 to-blue-100 p-4 rounded-xl border-2 border-blue-200 shadow-lg animate-fade-in">
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="hidden rounded-2xl border-2 border-brand-200 bg-gradient-to-r from-brand-50 to-indigo-50 p-4 shadow-card lg:block">
+              <div className="flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
-                  <div 
-                    className="w-12 h-12 rounded-full border-2 border-white shadow-md" 
-                    style={{ backgroundColor: getColor(selectedProduct.colorName) }}
-                  ></div>
+                  <div className="h-12 w-12 rounded-xl shadow-md ring-2 ring-white" style={{ backgroundColor: getColor(selectedProduct.colorName) }} />
                   <div>
-                    <h3 className="font-bold text-gray-800 text-base md:text-lg capitalize">
-                      {selectedProduct.colorName}
-                    </h3>
-                    <p className="text-xs text-blue-600 font-bold">
-                      Available: {selectedProduct.stockCount} | Rs. {selectedProduct.unitPrice.toLocaleString()}
+                    <h3 className="text-lg font-bold capitalize text-slate-800">{selectedProduct.colorName}</h3>
+                    <p className="text-xs font-bold text-brand-600">
+                      Available: {selectedProduct.stockCount} • Rs. {selectedProduct.unitPrice.toLocaleString()}
                     </p>
                   </div>
                 </div>
-                
-                <div className="flex items-center gap-3 w-full sm:w-auto">
-                  {/* Quantity Controls - Large touch targets */}
-                  <div className="flex items-center bg-white rounded-xl shadow-md border-2 border-blue-300">
-                    <button 
-                      onClick={() => setQty(Math.max(1, qty - 1))} 
-                      className="px-4 py-3 hover:bg-gray-100 text-gray-600 font-bold transition-all active:scale-95 min-w-[44px] min-h-[44px]"
-                    >
-                      <Minus size={20}/>
+
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center rounded-2xl border-2 border-brand-200 bg-white shadow-sm">
+                    <button onClick={() => setQty(Math.max(1, qty - 1))} className="px-4 py-3 font-bold text-slate-600 transition-all hover:bg-slate-100 active:scale-95">
+                      <Minus size={20} />
                     </button>
-                    <input 
-                      type="number" 
-                      value={qty} 
+                    <input
+                      type="number"
+                      value={qty}
                       onChange={(e) => setQty(Math.max(1, Math.min(selectedProduct.stockCount, parseInt(e.target.value) || 1)))}
-                      className="w-16 text-center font-bold text-lg text-gray-800 outline-none" 
+                      className="w-16 text-center text-lg font-bold text-slate-800 outline-none"
                     />
-                    <button 
-                      onClick={() => setQty(Math.min(selectedProduct.stockCount, qty + 1))} 
-                      className="px-4 py-3 hover:bg-gray-100 text-gray-600 font-bold transition-all active:scale-95 min-w-[44px] min-h-[44px]"
-                    >
-                      <Plus size={20}/>
+                    <button onClick={() => setQty(Math.min(selectedProduct.stockCount, qty + 1))} className="px-4 py-3 font-bold text-slate-600 transition-all hover:bg-slate-100 active:scale-95">
+                      <Plus size={20} />
                     </button>
                   </div>
-                  
-                  {/* Add to Bill Button */}
-                  <button 
-                    onClick={addToCart} 
-                    className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-xl font-bold shadow-lg transition-all active:scale-95 flex-1 sm:flex-none min-h-[44px]"
-                  >
+                  <button onClick={addToCart} className="rounded-2xl bg-brand-600 px-6 py-3 font-bold text-white shadow-float transition-all hover:bg-brand-700 active:scale-95">
                     Add to Bill
                   </button>
                 </div>
@@ -232,48 +248,34 @@ const SalesPOS = ({ products, fetchData, API_URL }) => {
             </div>
           )}
 
-          {/* Cart Items - Desktop Only (Mobile uses FAB) */}
-          <div className="hidden lg:block bg-white p-6 rounded-xl shadow-sm border border-gray-100">
-            <h4 className="text-sm font-bold text-gray-500 uppercase mb-3 tracking-wider">Cart Items</h4>
-            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+          {/* Cart Items - Desktop Only */}
+          <div className="hidden rounded-2xl border border-slate-100 bg-white p-6 shadow-card lg:block">
+            <h4 className="mb-3 text-sm font-bold uppercase tracking-wider text-slate-500">Cart Items</h4>
+            <div className="custom-scrollbar max-h-64 space-y-2 overflow-y-auto pr-1">
               {cart.length === 0 ? (
-                <div className="bg-gray-50 rounded-lg p-6 text-center text-gray-400 text-sm border border-dashed border-gray-200">
+                <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-sm text-slate-400">
                   No items added yet.
                 </div>
               ) : (
                 cart.map((item, index) => (
-                  <div key={index} className="flex justify-between items-center bg-gray-50 p-3 rounded-lg border border-gray-100 hover:bg-white hover:shadow-sm transition-all">
-                    <div className="flex items-center gap-3 flex-1">
-                      <div className="w-3 h-3 rounded-full" style={{ backgroundColor: getColor(item.colorName) }}></div>
-                      <span className="font-bold text-gray-700 capitalize">{item.colorName}</span>
-                      
-                      {/* Inline Qty Adjust */}
-                      <div className="flex items-center gap-1 ml-auto">
-                        <button 
-                          onClick={() => updateCartQty(index, item.qty - 1)}
-                          className="p-1 hover:bg-gray-200 rounded transition-all active:scale-95"
-                        >
-                          <Minus size={14}/>
+                  <div key={index} className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50 p-3 transition-all hover:bg-white hover:shadow-sm">
+                    <div className="flex flex-1 items-center gap-3">
+                      <div className="h-3 w-3 rounded-full" style={{ backgroundColor: getColor(item.colorName) }} />
+                      <span className="font-bold capitalize text-slate-700">{item.colorName}</span>
+                      <div className="ml-auto flex items-center gap-1">
+                        <button onClick={() => updateCartQty(index, item.qty - 1)} className="rounded p-1 transition-all hover:bg-slate-200 active:scale-95">
+                          <Minus size={14} />
                         </button>
-                        <span className="text-sm font-bold text-gray-600 min-w-[24px] text-center">
-                          {item.qty}
-                        </span>
-                        <button 
-                          onClick={() => updateCartQty(index, item.qty + 1)}
-                          className="p-1 hover:bg-gray-200 rounded transition-all active:scale-95"
-                        >
-                          <Plus size={14}/>
+                        <span className="min-w-[24px] text-center text-sm font-bold text-slate-600">{item.qty}</span>
+                        <button onClick={() => updateCartQty(index, item.qty + 1)} className="rounded p-1 transition-all hover:bg-slate-200 active:scale-95">
+                          <Plus size={14} />
                         </button>
                       </div>
                     </div>
-                    
                     <div className="flex items-center gap-3">
-                      <span className="font-bold text-gray-800">Rs. {(item.price * item.qty).toLocaleString()}</span>
-                      <button 
-                        onClick={() => removeFromCart(index)} 
-                        className="text-gray-400 hover:text-red-500 transition-colors p-1"
-                      >
-                        <X size={18}/>
+                      <span className="font-bold text-slate-800">Rs. {(item.price * item.qty).toLocaleString()}</span>
+                      <button onClick={() => removeFromCart(index)} className="p-1 text-slate-400 transition-colors hover:text-rose-500">
+                        <X size={18} />
                       </button>
                     </div>
                   </div>
@@ -284,195 +286,250 @@ const SalesPOS = ({ products, fetchData, API_URL }) => {
         </div>
 
         {/* --- DESKTOP PAYMENT SIDEBAR --- */}
-        <div className="hidden lg:block bg-white p-6 rounded-xl shadow-sm border border-gray-100 lg:sticky lg:top-4 h-fit">
-          <h3 className="text-lg font-bold mb-6 text-gray-800">Payment Summary</h3>
-          
+        <div className="hidden h-fit rounded-2xl border border-slate-100 bg-white p-6 shadow-card lg:sticky lg:top-4 lg:block">
+          <h3 className="mb-6 text-lg font-bold text-slate-800">Payment Summary</h3>
+
           <div className="space-y-6">
-            <div className="flex justify-between items-end">
-              <span className="text-gray-500 font-bold">Total Amount</span>
-              <span className="text-2xl font-black text-gray-800">Rs. {total.toLocaleString()}</span>
+            <div className="flex items-end justify-between">
+              <span className="font-bold text-slate-500">Total Amount</span>
+              <span className="text-2xl font-black text-slate-800">Rs. {total.toLocaleString()}</span>
             </div>
-            
+
             <div>
-              <label className="text-xs font-bold text-gray-500 uppercase">Customer Name</label>
-              <input 
-                value={customer} 
-                onChange={e => setCustomer(e.target.value)} 
-                className="w-full border p-3 rounded-lg mt-1 outline-none focus:ring-2 ring-blue-500 bg-gray-50 focus:bg-white" 
-                placeholder="Enter Name" 
+              <label className="text-xs font-bold uppercase text-slate-500">Customer Name</label>
+              <input
+                value={customer}
+                onChange={(e) => setCustomer(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 p-3 outline-none focus:border-brand-400 focus:bg-white focus:ring-4 focus:ring-brand-100"
+                placeholder="Enter Name"
               />
             </div>
-            
-            <div className="bg-blue-50 p-4 rounded-xl border border-blue-100">
-              <label className="text-xs text-blue-600 font-bold uppercase mb-1 block">Amount Paid (Rs)</label>
-              <input 
-                type="number" 
-                value={paidAmount} 
-                onChange={e => setPaidAmount(e.target.value)} 
-                className="w-full bg-white border border-blue-200 p-3 rounded-lg text-right font-bold text-xl outline-none focus:ring-2 ring-blue-400 text-gray-800" 
-                placeholder="0" 
+
+            <div className="rounded-2xl border border-brand-100 bg-brand-50 p-4">
+              <label className="mb-1 block text-xs font-bold uppercase text-brand-600">Amount Paid (Rs)</label>
+              <input
+                type="number"
+                value={paidAmount}
+                onChange={(e) => setPaidAmount(e.target.value)}
+                className="w-full rounded-xl border border-brand-200 bg-white p-3 text-right text-xl font-bold text-slate-800 outline-none focus:ring-4 focus:ring-brand-100"
+                placeholder="0"
               />
             </div>
 
             <div>
-              <label className="text-xs text-gray-400 font-bold uppercase mb-1 block">Note (Optional)</label>
-              <textarea 
-                value={note} 
-                onChange={e => setNote(e.target.value)} 
-                className="w-full border border-gray-200 p-3 rounded-lg text-sm outline-none focus:ring-2 ring-gray-200 bg-gray-50 focus:bg-white resize-none" 
-                placeholder="Add a short note..." 
+              <label className="mb-1 block text-xs font-bold uppercase text-slate-400">Note (Optional)</label>
+              <textarea
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                className="w-full resize-none rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:bg-white focus:ring-4 focus:ring-brand-100"
+                placeholder="Add a short note…"
                 rows="2"
               />
             </div>
 
             <div className="space-y-2">
-              <div className="flex justify-between items-center">
-                <span className="text-gray-500 font-medium">Balance Due</span>
-                <span className={`text-lg font-bold ${balance > 0 ? 'text-red-500' : 'text-green-600'}`}>
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-slate-500">Balance Due</span>
+                <span className={`text-lg font-bold ${balance > 0 ? 'text-rose-500' : 'text-emerald-600'}`}>
                   Rs. {balance > 0 ? balance.toLocaleString() : 0}
                 </span>
               </div>
-              <div className="flex justify-between items-center">
-                <span className="text-gray-500 text-sm">Status</span>
-                <span className={`px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wide 
-                  ${balance <= 0 ? 'bg-green-100 text-green-700' : (parseFloat(paidAmount)>0 ? 'bg-yellow-100 text-yellow-700' : 'bg-red-100 text-red-700')}
-                `}>
-                  {balance <= 0 ? 'Paid' : (parseFloat(paidAmount)>0 ? 'Partial' : 'Credit')}
+              <div className="flex items-center justify-between">
+                <span className="text-sm text-slate-500">Status</span>
+                <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wide
+                  ${balance <= 0 ? 'bg-emerald-100 text-emerald-700' : parseFloat(paidAmount) > 0 ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'}`}>
+                  {balance <= 0 ? 'Paid' : parseFloat(paidAmount) > 0 ? 'Partial' : 'Credit'}
                 </span>
               </div>
             </div>
 
-            <button 
-              onClick={handleCheckout} 
-              className="w-full bg-blue-600 hover:bg-blue-700 text-white py-4 rounded-xl font-bold text-lg shadow-lg shadow-blue-200 transition-all active:scale-95 flex items-center justify-center gap-2 mt-4 min-h-[56px]"
-            >
-              <Save size={20}/> Complete Sale
+            <button onClick={handleCheckout} className="mt-4 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl bg-brand-600 py-4 text-lg font-bold text-white shadow-float transition-all hover:bg-brand-700 active:scale-95">
+              <Save size={20} /> Complete Sale
             </button>
           </div>
         </div>
       </div>
 
-      {/* --- MOBILE FLOATING BILL FAB (Always Visible with Bounce Animation) --- */}
-      {cart.length > 0 && (
+      {/* ===================== MOBILE FLOATING LAYER ===================== */}
+
+      {/* Selected-product action bar (mobile) — thumb reachable */}
+      {selectedProduct && (
+        <div
+          className="fixed inset-x-3 z-40 animate-slide-up lg:hidden"
+          style={{ bottom: 'calc(env(safe-area-inset-bottom) + 5rem)' }}
+        >
+          <div className="rounded-3xl border border-slate-100 bg-white p-3 shadow-sheet">
+            <div className="mb-3 flex items-center gap-3">
+              <div className="h-11 w-11 rounded-xl shadow-md ring-2 ring-white" style={{ backgroundColor: getColor(selectedProduct.colorName) }} />
+              <div className="min-w-0 flex-1">
+                <h3 className="truncate text-base font-bold capitalize text-slate-800">{selectedProduct.colorName}</h3>
+                <p className="text-xs font-bold text-brand-600">
+                  {selectedProduct.stockCount} left • Rs. {selectedProduct.unitPrice.toLocaleString()}
+                </p>
+              </div>
+              <button onClick={() => setSelectedProduct(null)} className="rounded-full p-2 text-slate-400 hover:bg-slate-100">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="flex items-center rounded-2xl border-2 border-slate-200 bg-slate-50">
+                <button onClick={() => setQty(Math.max(1, qty - 1))} className="px-4 py-2.5 font-bold text-slate-600 active:scale-90">
+                  <Minus size={18} />
+                </button>
+                <input
+                  type="number"
+                  value={qty}
+                  onChange={(e) => setQty(Math.max(1, Math.min(selectedProduct.stockCount, parseInt(e.target.value) || 1)))}
+                  className="w-12 bg-transparent text-center text-lg font-bold text-slate-800 outline-none"
+                  inputMode="numeric"
+                />
+                <button onClick={() => setQty(Math.min(selectedProduct.stockCount, qty + 1))} className="px-4 py-2.5 font-bold text-slate-600 active:scale-90">
+                  <Plus size={18} />
+                </button>
+              </div>
+              <button onClick={addToCart} className="flex flex-1 items-center justify-center gap-2 rounded-2xl bg-brand-gradient py-3 font-bold text-white shadow-float active:scale-95">
+                <Plus size={18} /> Add to Bill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating cart bar (mobile) */}
+      {cart.length > 0 && !selectedProduct && (
         <button
           onClick={() => setIsCheckoutOpen(true)}
-          className="lg:hidden fixed bottom-20 right-4 bg-gradient-to-r from-blue-600 to-blue-700 text-white rounded-2xl shadow-2xl px-5 py-3 flex items-center gap-3 transition-all active:scale-95 z-40 animate-bounce-once hover:shadow-blue-500/50"
+          className="fixed inset-x-3 z-40 flex items-center justify-between rounded-3xl bg-brand-gradient px-5 py-3.5 text-white shadow-float transition-all active:scale-[0.98] lg:hidden"
+          style={{ bottom: 'calc(env(safe-area-inset-bottom) + 5rem)' }}
         >
-          <div className="flex flex-col items-start">
-            <span className="text-[10px] font-medium uppercase tracking-wide opacity-90">Proceed to</span>
-            <span className="text-lg font-bold leading-tight">Bill</span>
+          <div className="flex items-center gap-3">
+            <div className="relative flex h-10 w-10 items-center justify-center rounded-2xl bg-white/20">
+              <ShoppingBag size={20} />
+              <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-white px-1 text-[11px] font-extrabold text-brand-700 shadow ring-2 ring-brand-600">
+                {cart.length}
+              </span>
+            </div>
+            <div className="text-left">
+              <p className="text-[11px] font-medium uppercase tracking-wide opacity-90">{cartItemCount} items in bill</p>
+              <p className="text-lg font-extrabold leading-tight">Rs. {total.toLocaleString()}</p>
+            </div>
           </div>
-          <div className="border-l border-white/30 pl-3 flex flex-col items-end">
-            <span className="text-xs opacity-90">{cartItemCount} items</span>
-            <span className="text-base font-black">Rs. {total.toLocaleString()}</span>
-          </div>
-          <div className="absolute -top-1 -right-1 bg-red-500 text-white rounded-full w-7 h-7 flex items-center justify-center text-xs font-bold shadow-lg animate-pulse">
-            {cart.length}
-          </div>
+          <span className="flex items-center gap-1 rounded-full bg-white/20 px-4 py-2 text-sm font-bold">
+            Checkout →
+          </span>
         </button>
       )}
 
-      {/* --- MOBILE BOTTOM SHEET CHECKOUT (Optimized & Compact) --- */}
+      {/* ===================== MOBILE CHECKOUT SHEET ===================== */}
       {isCheckoutOpen && (
         <>
-          {/* Backdrop */}
-          <div 
-            className="lg:hidden fixed inset-0 bg-black/60 z-50 animate-fade-in"
-            onClick={() => setIsCheckoutOpen(false)}
-          ></div>
-          
-          {/* Bottom Sheet - Optimized Layout */}
-          <div className="lg:hidden fixed bottom-0 left-0 right-0 bg-white rounded-t-3xl shadow-2xl z-50 max-h-[80vh] flex flex-col animate-slide-up pb-16">
-            {/* Sticky Header */}
-            <div className="sticky top-0 bg-white pt-2 pb-3 border-b border-gray-200 z-10 flex-shrink-0 rounded-t-3xl">
-              <div className="w-12 h-1 bg-gray-300 rounded-full mx-auto mb-2"></div>
-              <div className="flex justify-between items-center px-4">
+          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm animate-fade-in lg:hidden" onClick={() => setIsCheckoutOpen(false)} />
+
+          <div className="fixed inset-x-0 bottom-0 z-50 flex max-h-[88vh] flex-col rounded-t-4xl bg-white shadow-sheet animate-slide-up lg:hidden">
+            {/* Header */}
+            <div className="flex-shrink-0 rounded-t-4xl border-b border-slate-100 bg-white px-4 pb-3 pt-2.5">
+              <div className="mx-auto mb-3 h-1.5 w-12 rounded-full bg-slate-300" />
+              <div className="flex items-center justify-between">
                 <div>
-                  <h3 className="text-lg font-bold text-gray-800">Complete Bill</h3>
-                  <p className="text-xs text-gray-500">{cartItemCount} items • Rs. {total.toLocaleString()}</p>
+                  <h3 className="text-lg font-bold text-slate-800">Complete Bill</h3>
+                  <p className="text-xs text-slate-500">{cartItemCount} items • Rs. {total.toLocaleString()}</p>
                 </div>
-                <button 
-                  onClick={() => setIsCheckoutOpen(false)}
-                  className="p-2 hover:bg-gray-100 rounded-full transition-all active:scale-95 min-w-[44px] min-h-[44px] flex items-center justify-center"
-                >
-                  <X size={20} className="text-gray-600"/>
+                <button onClick={() => setIsCheckoutOpen(false)} className="flex h-10 w-10 items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 active:scale-90">
+                  <X size={20} />
                 </button>
               </div>
             </div>
 
-            {/* Scrollable Content Area */}
-            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 custom-scrollbar">
-              {/* Cart Summary - Compact & Scrollable */}
-              <div className="bg-gray-50 rounded-xl p-3 border border-gray-200">
-                <h4 className="text-xs font-bold text-gray-500 uppercase mb-2">Order Items</h4>
-                <div className="space-y-1.5 max-h-32 overflow-y-auto custom-scrollbar">
+            {/* Body */}
+            <div className="custom-scrollbar flex-1 space-y-4 overflow-y-auto px-4 py-4">
+              {/* Order items with inline edit */}
+              <div className="rounded-2xl border border-slate-100 bg-slate-50 p-3">
+                <h4 className="mb-2 text-xs font-bold uppercase text-slate-500">Order Items</h4>
+                <div className="custom-scrollbar max-h-44 space-y-1.5 overflow-y-auto">
                   {cart.map((item, index) => (
-                    <div key={index} className="flex justify-between items-center text-sm py-1">
-                      <div className="flex items-center gap-2 flex-1 min-w-0">
-                        <div className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: getColor(item.colorName) }}></div>
-                        <span className="font-medium capitalize truncate">{item.colorName}</span>
-                        <span className="text-gray-500 flex-shrink-0">×{item.qty}</span>
+                    <div key={index} className="flex items-center gap-2 rounded-xl bg-white p-2">
+                      <div className="h-3 w-3 flex-shrink-0 rounded-full" style={{ backgroundColor: getColor(item.colorName) }} />
+                      <span className="flex-1 truncate text-sm font-semibold capitalize text-slate-700">{item.colorName}</span>
+                      <div className="flex items-center gap-0.5">
+                        <button onClick={() => updateCartQty(index, item.qty - 1)} className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 active:scale-90">
+                          <Minus size={14} />
+                        </button>
+                        <span className="min-w-[20px] text-center text-sm font-bold text-slate-700">{item.qty}</span>
+                        <button onClick={() => updateCartQty(index, item.qty + 1)} className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 active:scale-90">
+                          <Plus size={14} />
+                        </button>
                       </div>
-                      <span className="font-bold text-gray-800 flex-shrink-0">Rs. {(item.price * item.qty).toLocaleString()}</span>
+                      <span className="w-20 text-right text-sm font-bold text-slate-800">Rs. {(item.price * item.qty).toLocaleString()}</span>
+                      <button onClick={() => removeFromCart(index)} className="rounded-lg p-1 text-slate-300 hover:text-rose-500">
+                        <Trash2 size={15} />
+                      </button>
                     </div>
                   ))}
                 </div>
-                <div className="border-t border-gray-300 mt-2 pt-2 flex justify-between items-center">
-                  <span className="font-bold text-gray-700 text-sm">Total Amount</span>
-                  <span className="text-xl font-black text-gray-800">Rs. {total.toLocaleString()}</span>
+                <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
+                  <span className="text-sm font-bold text-slate-700">Total</span>
+                  <span className="text-xl font-black text-slate-800">Rs. {total.toLocaleString()}</span>
                 </div>
               </div>
 
-              {/* Customer Name - Compact */}
+              {/* Customer */}
               <div>
-                <label className="text-xs font-bold text-gray-700 mb-1 block">Customer Name</label>
-                <input 
-                  value={customer} 
-                  onChange={e => setCustomer(e.target.value)} 
-                  className="w-full border-2 border-gray-300 p-3 rounded-xl outline-none focus:ring-2 ring-blue-500 focus:border-blue-500 text-sm min-h-[48px]" 
-                  placeholder="Enter customer name" 
+                <label className="mb-1.5 block text-xs font-bold text-slate-700">Customer Name</label>
+                <input
+                  value={customer}
+                  onChange={(e) => setCustomer(e.target.value)}
+                  className="min-h-[50px] w-full rounded-2xl border-2 border-slate-200 bg-slate-50 p-3 text-sm font-medium outline-none focus:border-brand-400 focus:bg-white focus:ring-4 focus:ring-brand-100"
+                  placeholder="Enter customer name"
                 />
               </div>
 
-              {/* Payment Amount - Compact */}
+              {/* Payment with quick chips */}
               <div>
-                <label className="text-xs font-bold text-gray-700 mb-1 block">Amount Paid</label>
-                <input 
-                  type="number" 
-                  value={paidAmount} 
-                  onChange={e => setPaidAmount(e.target.value)} 
-                  className="w-full border-2 border-blue-400 bg-blue-50 p-3 rounded-xl text-right font-bold text-xl outline-none focus:ring-2 ring-blue-500 text-gray-800 min-h-[48px]" 
-                  placeholder="0" 
+                <label className="mb-1.5 block text-xs font-bold text-slate-700">Amount Paid</label>
+                <div className="mb-2 flex gap-2">
+                  <button onClick={() => setPaidAmount(String(total))} className="flex-1 rounded-xl border border-emerald-200 bg-emerald-50 py-2 text-xs font-bold text-emerald-700 active:scale-95">
+                    Full
+                  </button>
+                  <button onClick={() => setPaidAmount(String(Math.round(total / 2)))} className="flex-1 rounded-xl border border-amber-200 bg-amber-50 py-2 text-xs font-bold text-amber-700 active:scale-95">
+                    Half
+                  </button>
+                  <button onClick={() => setPaidAmount('0')} className="flex-1 rounded-xl border border-rose-200 bg-rose-50 py-2 text-xs font-bold text-rose-700 active:scale-95">
+                    Credit
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  value={paidAmount}
+                  onChange={(e) => setPaidAmount(e.target.value)}
+                  className="min-h-[50px] w-full rounded-2xl border-2 border-brand-300 bg-brand-50 p-3 text-right text-xl font-bold text-slate-800 outline-none focus:ring-4 focus:ring-brand-100"
+                  placeholder="0"
                   inputMode="decimal"
                 />
-                <div className="flex justify-between items-center mt-1.5 text-xs">
-                  <span className="text-gray-500 font-medium">Balance Due</span>
-                  <span className={`font-bold ${balance > 0 ? 'text-red-600' : 'text-green-600'}`}>
+                <div className="mt-2 flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-500">Balance Due</span>
+                  <span className={`text-sm font-bold ${balance > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
                     Rs. {balance > 0 ? balance.toLocaleString() : 0}
                   </span>
                 </div>
               </div>
 
-              {/* Note - Compact */}
+              {/* Note */}
               <div>
-                <label className="text-xs font-bold text-gray-700 mb-1 block">Note (Optional)</label>
-                <textarea 
-                  value={note} 
-                  onChange={e => setNote(e.target.value)} 
-                  className="w-full border-2 border-gray-300 p-2.5 rounded-xl text-sm outline-none focus:ring-2 ring-blue-500 resize-none" 
-                  placeholder="Add a note..." 
+                <label className="mb-1.5 block text-xs font-bold text-slate-700">Note (Optional)</label>
+                <textarea
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  className="w-full resize-none rounded-2xl border-2 border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:border-brand-400 focus:bg-white focus:ring-4 focus:ring-brand-100"
+                  placeholder="Add a note…"
                   rows="2"
                 />
               </div>
             </div>
 
-            {/* Sticky Footer - Complete Sale Button */}
-            <div className="sticky bottom-0 bg-white border-t border-gray-200 px-4 pt-3 pb-4 flex-shrink-0 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.1)]">
-              <button 
-                onClick={handleCheckout} 
-                className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white py-3.5 rounded-xl font-bold text-base shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2 min-h-[52px]"
-              >
-                <Save size={20}/> Complete Sale
+            {/* Footer */}
+            <div className="flex-shrink-0 border-t border-slate-100 bg-white px-4 pt-3 pb-safe shadow-[0_-4px_20px_-8px_rgba(16,24,40,0.15)]">
+              <button onClick={handleCheckout} className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-brand-gradient py-3.5 text-base font-bold text-white shadow-float transition-all active:scale-95">
+                <Save size={20} /> Complete Sale • Rs. {total.toLocaleString()}
               </button>
             </div>
           </div>
