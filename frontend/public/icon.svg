@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Background -->
+  <rect width="512" height="512" rx="112" fill="#4f46e5"/>
+  <!-- Store bag body -->
+  <rect x="128" y="220" width="256" height="196" rx="20" fill="white"/>
+  <!-- Bag handle -->
+  <path d="M192 220 C192 160 320 160 320 220" fill="none" stroke="white" stroke-width="28" stroke-linecap="round"/>
+  <!-- Dollar / price lines -->
+  <rect x="176" y="290" width="80" height="16" rx="8" fill="#4f46e5"/>
+  <rect x="176" y="322" width="56" height="16" rx="8" fill="#4f46e5" opacity="0.6"/>
+  <!-- Coin -->
+  <circle cx="340" cy="306" r="32" fill="#eef2ff"/>
+  <text x="340" y="316" text-anchor="middle" font-size="36" font-weight="bold" fill="#4f46e5" font-family="Arial">$</text>
+</svg>
