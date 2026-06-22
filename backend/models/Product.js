@@ -1,10 +1,12 @@
 const mongoose = require('mongoose');
 
 const productSchema = new mongoose.Schema({
-  colorName: { type: String, required: true }, // උදා: Red
-  unitWeight: { type: Number, required: true }, // උදා: 9 (g)
-  unitPrice: { type: Number, required: true }, // උදා: 3000
-  stockCount: { type: Number, default: 0 }     // උදා: 50
-});
+  colorName: { type: String, required: true, trim: true },
+  unitWeight: { type: Number, default: 0 },
+  unitPrice: { type: Number, required: true, min: 0 },
+  stockCount: { type: Number, default: 0, min: 0 },
+  // Per-product low-stock threshold (replaces the hard-coded "< 5" rule)
+  reorderLevel: { type: Number, default: 5, min: 0 },
+}, { timestamps: true });
 
 module.exports = mongoose.model('Product', productSchema);

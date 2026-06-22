@@ -1,35 +1,45 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import axios from 'axios';
-import { Filter, Trash2, FileText, Info, Wallet, X, CheckCircle, Edit3, Calendar, ChevronDown, ChevronUp, AlertTriangle, Package, Clock } from 'lucide-react';
+import { Trash2, FileText, Info, Wallet, X, CheckCircle, Edit3, Calendar, ChevronDown, ChevronUp, AlertTriangle, Package, Clock, Search } from 'lucide-react';
 import { useUser } from "@clerk/clerk-react";
+import { getColor } from '../utils/colors';
+import { useToast, useConfirm } from './ui/Feedback';
+
+const STATUS_STYLES = {
+  Paid: 'bg-emerald-100 text-emerald-700',
+  Credit: 'bg-rose-100 text-rose-700',
+  Partial: 'bg-amber-100 text-amber-700',
+};
 
 const TransactionHistory = ({ sales, fetchData, API_URL, role }) => {
   const { user } = useUser();
+  const toast = useToast();
+  const confirm = useConfirm();
+
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [filterStatus, setFilterStatus] = useState('All');
-  const [showBin, setShowBin] = useState(false); 
+  const [searchName, setSearchName] = useState('');
+  const [showBin, setShowBin] = useState(false);
 
   // --- MODALS STATE ---
   const [isRepayModalOpen, setRepayModalOpen] = useState(false);
-  const [isDetailsModalOpen, setDetailsModalOpen] = useState(false); // Note & History Modal
-  const [isDeletionModalOpen, setDeletionModalOpen] = useState(false); // Deletion Request Modal (Staff)
-  const [isAdminDeleteModalOpen, setAdminDeleteModalOpen] = useState(false); // Direct Delete Modal (Admin)
-  const [isAdminReviewOpen, setAdminReviewOpen] = useState(false); // Admin Review Modal
-  
+  const [isDetailsModalOpen, setDetailsModalOpen] = useState(false);
+  const [isDeletionModalOpen, setDeletionModalOpen] = useState(false);
+  const [isAdminReviewOpen, setAdminReviewOpen] = useState(false);
+
   const [selectedSale, setSelectedSale] = useState(null);
   const [repayAmount, setRepayAmount] = useState('');
   const [noteText, setNoteText] = useState('');
   const [deletionReason, setDeletionReason] = useState('');
-  
+
   // --- DELETION REQUESTS STATE ---
   const [pendingDeletions, setPendingDeletions] = useState([]);
-  const [myDeletionRequests, setMyDeletionRequests] = useState([]); // Staff's own requests
-  
+  const [myDeletionRequests, setMyDeletionRequests] = useState([]);
+
   // --- MOBILE CARD EXPANSION STATE ---
   const [expandedId, setExpandedId] = useState(null);
 
-  // Fetch pending deletion requests (Admin only)
   const fetchPendingDeletions = async () => {
     if (role !== 'admin') return;
     try {
@@ -40,12 +50,11 @@ const TransactionHistory = ({ sales, fetchData, API_URL, role }) => {
     }
   };
 
-  // Fetch staff's own deletion requests
   const fetchMyDeletionRequests = async () => {
     if (role !== 'staff') return;
     try {
       const username = user?.fullName || user?.username || 'Staff User';
-      const res = await axios.get(`${API_URL}/deletion-requests/my/${username}`);
+      const res = await axios.get(`${API_URL}/deletion-requests/my/${encodeURIComponent(username)}`);
       setMyDeletionRequests(res.data);
     } catch (error) {
       console.error("Failed to fetch my deletion requests", error);
@@ -61,18 +70,18 @@ const TransactionHistory = ({ sales, fetchData, API_URL, role }) => {
   }, [role, user]);
 
   // Filter Logic
-  const filteredSales = sales
+  const filteredSales = useMemo(() => sales
     .filter(sale => {
       if (showBin) {
         if (!sale.isDeleted) return false;
       } else {
-        if (sale.isDeleted || sale.isArchived) return false; 
+        if (sale.isDeleted || sale.isArchived) return false;
       }
       if (role !== 'admin') {
         const saleDate = new Date(sale.date);
         const sevenDaysAgo = new Date();
         sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-        sevenDaysAgo.setHours(0, 0, 0, 0); 
+        sevenDaysAgo.setHours(0, 0, 0, 0);
         saleDate.setHours(0, 0, 0, 0);
         if (saleDate < sevenDaysAgo) return false;
       }
@@ -81,267 +90,223 @@ const TransactionHistory = ({ sales, fetchData, API_URL, role }) => {
       const end = endDate ? new Date(endDate) : null;
       const dateMatch = (!start || saleDate >= start) && (!end || saleDate <= end);
       const statusMatch = filterStatus === 'All' || sale.status === filterStatus;
-      return dateMatch && statusMatch;
+      const nameMatch = !searchName.trim() || sale.customerName?.toLowerCase().includes(searchName.trim().toLowerCase());
+      return dateMatch && statusMatch && nameMatch;
     })
     .sort((a, b) => {
-      const dateA = new Date(a.date);
-      const dateB = new Date(b.date);
-      const dateDiff = dateB - dateA;
-      
+      const dateDiff = new Date(b.date) - new Date(a.date);
       if (dateDiff === 0) {
-        if (a.createdAt && b.createdAt) {
-          return new Date(b.createdAt) - new Date(a.createdAt);
-        }
+        if (a.createdAt && b.createdAt) return new Date(b.createdAt) - new Date(a.createdAt);
         return b._id > a._id ? 1 : -1;
       }
-      
       return dateDiff;
-    });
+    }), [sales, showBin, role, startDate, endDate, filterStatus, searchName]);
 
-  // Open deletion request modal (Staff) or direct delete modal (Admin)
-  const openDeletionModal = (sale) => {
+  const openDeletionModal = async (sale) => {
     setSelectedSale(sale);
     setDeletionReason('');
-    
     if (role === 'admin') {
-      setAdminDeleteModalOpen(true);
+      // Admin: single strong confirmation, then immediate delete
+      const totalUnits = sale.items.reduce((sum, i) => sum + (i.quantity || i.qty || 0), 0);
+      const ok = await confirm({
+        title: 'Delete this transaction?',
+        message: `${sale.customerName} • Rs. ${sale.totalAmount.toLocaleString()}\n\nThis returns ${totalUnits} units to stock and adjusts batch totals. This cannot be undone.`,
+        confirmText: 'Delete Now',
+        tone: 'danger',
+      });
+      if (ok) handleAdminDirectDelete(sale);
     } else {
       setDeletionModalOpen(true);
     }
   };
 
   // Admin: Direct delete with stock reversal
-  const handleAdminDirectDelete = async () => {
-    if (!selectedSale) return;
-
-    // Double confirmation for admin
-    const totalUnits = selectedSale.items.reduce((sum, i) => sum + (i.quantity || i.qty || 0), 0);
-    const confirmMessage = `⚠️ CONFIRM DELETION\n\nThis action will IMMEDIATELY:\n• Return ${totalUnits} units to stock\n• Adjust batch financial totals\n• Mark transaction as deleted\n\nCustomer: ${selectedSale.customerName}\nAmount: Rs. ${selectedSale.totalAmount.toLocaleString()}\n\nThis cannot be undone. Continue?`;
-    
-    if (!confirm(confirmMessage)) {
-      return;
-    }
-
-    // Second confirmation
-    if (!confirm("Are you absolutely sure? This will affect inventory and financial records.")) {
-      return;
-    }
-
+  const handleAdminDirectDelete = async (sale) => {
+    const target = sale || selectedSale;
+    if (!target) return;
     try {
       const username = user?.fullName || user?.username || 'Admin';
-      
-      // First create a deletion request
       const requestRes = await axios.post(`${API_URL}/deletion-requests`, {
-        transactionId: selectedSale._id,
+        transactionId: target._id,
         requestedBy: username,
-        reason: 'Admin direct deletion - immediate action'
+        reason: 'Admin direct deletion - immediate action',
       });
-
-      // Immediately approve it to trigger stock reversal
       const approveRes = await axios.put(`${API_URL}/deletion-requests/${requestRes.data.request._id}/approve`, {
-        reviewedBy: username
+        reviewedBy: username,
       });
-
-      alert(`✅ Transaction Deleted Successfully!\n\nStock Updates:\n${approveRes.data.stockUpdates.map(u => `• ${u.colorName}: +${u.quantityReturned} units (now ${u.newStock})`).join('\n')}\n\nBatch totals have been adjusted.`);
-      
-      setAdminDeleteModalOpen(false);
+      toast.success(`Transaction deleted • ${approveRes.data.stockUpdates.length} item(s) returned to stock`, { title: 'Deleted ✅' });
       setSelectedSale(null);
       fetchData();
       fetchPendingDeletions();
     } catch (error) {
-      alert("Failed to delete transaction. Please try again.");
-      console.error(error);
+      toast.error('Failed to delete transaction. Please try again.');
     }
   };
 
-  // Submit deletion request (Staff only)
   const handleSubmitDeletionRequest = async () => {
     if (!deletionReason || deletionReason.trim().length < 15) {
-      return alert("Please provide a detailed reason (minimum 15 characters)");
+      return toast.warning('Please provide a detailed reason (min 15 characters)');
     }
-
     try {
       const username = user?.fullName || user?.username || 'Staff User';
-      
       await axios.post(`${API_URL}/deletion-requests`, {
         transactionId: selectedSale._id,
         requestedBy: username,
-        reason: deletionReason
+        reason: deletionReason,
       });
-
-      alert("Deletion request submitted successfully! ✅\n\nAdmin will review your request. Stock will only be reversed if approved.");
-      
+      toast.success('Request sent to admin. Stock reverses only if approved.', { title: 'Submitted ✅' });
       setDeletionModalOpen(false);
       setDeletionReason('');
       setSelectedSale(null);
       fetchMyDeletionRequests();
     } catch (error) {
-      alert("Failed to submit deletion request");
-      console.error(error);
+      toast.error('Failed to submit deletion request');
     }
   };
 
-  // Check if transaction has pending deletion request
-  const hasPendingDeletionRequest = (transactionId) => {
-    return myDeletionRequests.some(req => 
-      req.transactionId === transactionId && req.status === 'pending'
-    );
-  };
+  const hasPendingDeletionRequest = (transactionId) =>
+    myDeletionRequests.some(req => req.transactionId === transactionId && req.status === 'pending');
 
-  // Admin: Approve deletion request
   const handleApproveDeletion = async (request) => {
-    if (!confirm(`Approve deletion? This will:\n• Return ${request.items.reduce((sum, i) => sum + (i.quantity || i.qty), 0)} units to stock\n• Adjust batch totals\n• Mark transaction as deleted`)) {
-      return;
-    }
-
+    const units = request.items.reduce((sum, i) => sum + (i.quantity || i.qty), 0);
+    const ok = await confirm({
+      title: 'Approve deletion?',
+      message: `Returns ${units} units to stock and adjusts batch totals.`,
+      confirmText: 'Approve',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const res = await axios.put(`${API_URL}/deletion-requests/${request._id}/approve`, {
-        reviewedBy: user?.fullName || user?.username || 'Admin'
+        reviewedBy: user?.fullName || user?.username || 'Admin',
       });
-
-      alert(`✅ Deletion Approved!\n\nStock Updates:\n${res.data.stockUpdates.map(u => `• ${u.colorName}: +${u.quantityReturned} units (now ${u.newStock})`).join('\n')}`);
-      
+      toast.success(`Approved • ${res.data.stockUpdates.length} item(s) returned to stock`);
       fetchPendingDeletions();
       fetchData();
       setAdminReviewOpen(false);
     } catch (error) {
-      alert("Failed to approve deletion");
-      console.error(error);
+      toast.error('Failed to approve deletion');
     }
   };
 
-  // Admin: Reject deletion request
   const handleRejectDeletion = async (request) => {
-    if (!confirm("Reject this deletion request?")) return;
-
+    const ok = await confirm({ title: 'Reject this request?', confirmText: 'Reject', tone: 'danger' });
+    if (!ok) return;
     try {
       await axios.put(`${API_URL}/deletion-requests/${request._id}/reject`, {
-        reviewedBy: user?.fullName || user?.username || 'Admin'
+        reviewedBy: user?.fullName || user?.username || 'Admin',
       });
-
-      alert("Deletion request rejected");
+      toast.info('Deletion request rejected');
       fetchPendingDeletions();
       setAdminReviewOpen(false);
     } catch (error) {
-      alert("Failed to reject deletion");
-      console.error(error);
+      toast.error('Failed to reject deletion');
     }
   };
 
-  // Open Payment Modal
   const openRepayModal = (sale) => {
     setSelectedSale(sale);
     setRepayAmount('');
     setRepayModalOpen(true);
   };
 
-  // ✅ Open Details/Edit Note Modal
   const openDetailsModal = (sale) => {
     setSelectedSale(sale);
-    setNoteText(sale.note || ""); // තිබ්බ Note එක ගන්න, නැත්නම් හිස් කරන්න
+    setNoteText(sale.note || "");
     setDetailsModalOpen(true);
   };
 
-  // ✅ Submit Payment
   const handleRepaySubmit = async () => {
-    if (!repayAmount || parseFloat(repayAmount) <= 0) return alert("Enter valid amount");
+    if (!repayAmount || parseFloat(repayAmount) <= 0) return toast.warning('Enter a valid amount');
     const balance = selectedSale.totalAmount - selectedSale.paidAmount;
-    if (parseFloat(repayAmount) > balance) return alert(`Cannot pay more than due amount (Rs. ${balance})`);
+    if (parseFloat(repayAmount) > balance) return toast.error(`Cannot pay more than the due amount (Rs. ${balance.toLocaleString()})`);
     try {
-        await axios.put(`${API_URL}/transactions/${selectedSale._id}/repay`, { amount: parseFloat(repayAmount) });
-        alert("Payment Updated! ✅");
-        setRepayModalOpen(false);
-        fetchData(); 
-    } catch (error) { alert("Update Failed"); }
+      await axios.put(`${API_URL}/transactions/${selectedSale._id}/repay`, { amount: parseFloat(repayAmount) });
+      toast.success('Payment recorded');
+      setRepayModalOpen(false);
+      fetchData();
+    } catch (error) {
+      toast.error('Update failed');
+    }
   };
 
-  // ✅ Save Edited Note
   const handleSaveNote = async () => {
     try {
-        await axios.put(`${API_URL}/transactions/${selectedSale._id}/note`, { note: noteText });
-        alert("Note Updated! 📝");
-        setDetailsModalOpen(false);
-        fetchData();
-    } catch (error) { alert("Failed to update note"); }
+      await axios.put(`${API_URL}/transactions/${selectedSale._id}/note`, { note: noteText });
+      toast.success('Note updated 📝');
+      setDetailsModalOpen(false);
+      fetchData();
+    } catch (error) {
+      toast.error('Failed to update note');
+    }
   };
 
   return (
     <div className="space-y-4">
       {/* ADMIN REVIEW PANEL - Pending Deletion Requests */}
       {role === 'admin' && pendingDeletions.length > 0 && !showBin && (
-        <div className="bg-gradient-to-r from-orange-50 to-red-50 border-2 border-orange-300 rounded-xl p-4 shadow-lg">
-          <div className="flex justify-between items-center mb-3">
+        <div className="rounded-2xl border-2 border-amber-200 bg-gradient-to-r from-amber-50 to-orange-50 p-4 shadow-card">
+          <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <AlertTriangle size={20} className="text-orange-600"/>
-              <h3 className="text-lg font-bold text-orange-800">Pending Deletion Requests</h3>
-              <span className="bg-orange-600 text-white text-xs font-bold px-2 py-1 rounded-full">
-                {pendingDeletions.length}
-              </span>
+              <AlertTriangle size={20} className="text-amber-600" />
+              <h3 className="text-base font-bold text-amber-800">Pending Deletion Requests</h3>
+              <span className="rounded-full bg-amber-600 px-2 py-0.5 text-xs font-bold text-white">{pendingDeletions.length}</span>
             </div>
-            <button 
-              onClick={() => setAdminReviewOpen(!isAdminReviewOpen)}
-              className="text-sm text-orange-600 hover:text-orange-800 font-semibold"
-            >
+            <button onClick={() => setAdminReviewOpen(!isAdminReviewOpen)} className="text-sm font-bold text-amber-700 hover:text-amber-900">
               {isAdminReviewOpen ? 'Hide' : 'Review'}
             </button>
           </div>
 
           {isAdminReviewOpen && (
-            <div className="space-y-3 mt-4">
+            <div className="space-y-3">
               {pendingDeletions.map((req) => {
                 const totalUnits = req.items.reduce((sum, i) => sum + (i.quantity || i.qty || 0), 0);
                 return (
-                  <div key={req._id} className="bg-white rounded-lg p-4 border-2 border-orange-200 shadow-sm">
-                    <div className="flex justify-between items-start mb-3">
+                  <div key={req._id} className="rounded-2xl border border-amber-200 bg-white p-4 shadow-soft">
+                    <div className="mb-3 flex items-start justify-between">
                       <div>
-                        <h4 className="font-bold text-gray-800">{req.customerName}</h4>
-                        <p className="text-xs text-gray-500">Date: {req.transactionDate}</p>
-                        <p className="text-xs text-gray-500">Requested by: {req.requestedBy}</p>
+                        <h4 className="font-bold text-slate-800">{req.customerName}</h4>
+                        <p className="text-xs text-slate-500">Date: {req.transactionDate}</p>
+                        <p className="text-xs text-slate-500">By: {req.requestedBy}</p>
                       </div>
                       <div className="text-right">
-                        <p className="text-sm font-bold text-gray-700">Rs. {req.totalAmount.toLocaleString()}</p>
-                        <p className="text-xs text-gray-500">Paid: Rs. {req.paidAmount.toLocaleString()}</p>
+                        <p className="text-sm font-bold text-slate-700">Rs. {req.totalAmount.toLocaleString()}</p>
+                        <p className="text-xs text-slate-500">Paid: Rs. {req.paidAmount.toLocaleString()}</p>
                       </div>
                     </div>
 
-                    {/* Stock Reversal Preview */}
-                    <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 mb-3">
-                      <div className="flex items-center gap-2 mb-2">
-                        <Package size={14} className="text-blue-600"/>
-                        <p className="text-xs font-bold text-blue-800 uppercase">Stock Reversal Preview</p>
+                    <div className="mb-3 rounded-xl border border-brand-100 bg-brand-50 p-3">
+                      <div className="mb-2 flex items-center gap-2">
+                        <Package size={14} className="text-brand-600" />
+                        <p className="text-xs font-bold uppercase text-brand-700">Stock Reversal Preview</p>
                       </div>
                       <div className="space-y-1">
                         {req.items.map((item, idx) => (
-                          <div key={idx} className="flex justify-between text-xs">
-                            <span className="text-gray-700 capitalize">{item.colorName}</span>
-                            <span className="font-semibold text-green-600">+{item.quantity || item.qty} units</span>
+                          <div key={idx} className="flex items-center justify-between text-xs">
+                            <span className="flex items-center gap-1.5 capitalize text-slate-700">
+                              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: getColor(item.colorName) }} />
+                              {item.colorName}
+                            </span>
+                            <span className="font-semibold text-emerald-600">+{item.quantity || item.qty} units</span>
                           </div>
                         ))}
                       </div>
-                      <p className="text-xs text-blue-700 font-bold mt-2 pt-2 border-t border-blue-200">
-                        Total: {totalUnits} units will be returned to stock
+                      <p className="mt-2 border-t border-brand-200 pt-2 text-xs font-bold text-brand-700">
+                        Total: {totalUnits} units returned to stock
                       </p>
                     </div>
 
-                    {/* Reason */}
-                    <div className="bg-gray-50 rounded-lg p-3 mb-3">
-                      <p className="text-xs font-bold text-gray-500 uppercase mb-1">Reason:</p>
-                      <p className="text-sm text-gray-700">{req.reason}</p>
+                    <div className="mb-3 rounded-xl bg-slate-50 p-3">
+                      <p className="mb-1 text-xs font-bold uppercase text-slate-500">Reason</p>
+                      <p className="text-sm text-slate-700">{req.reason}</p>
                     </div>
 
-                    {/* Action Buttons */}
                     <div className="flex gap-2">
-                      <button
-                        onClick={() => handleApproveDeletion(req)}
-                        className="flex-1 bg-green-600 hover:bg-green-700 text-white py-2 px-4 rounded-lg font-semibold text-sm flex items-center justify-center gap-2"
-                      >
-                        <CheckCircle size={16}/> Approve & Reverse Stock
+                      <button onClick={() => handleApproveDeletion(req)} className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white transition-all hover:bg-emerald-700 active:scale-95">
+                        <CheckCircle size={16} /> Approve &amp; Reverse
                       </button>
-                      <button
-                        onClick={() => handleRejectDeletion(req)}
-                        className="bg-red-500 hover:bg-red-600 text-white py-2 px-4 rounded-lg font-semibold text-sm"
-                      >
-                        <X size={16}/>
+                      <button onClick={() => handleRejectDeletion(req)} className="rounded-xl bg-rose-500 px-4 py-2.5 text-sm font-bold text-white transition-all hover:bg-rose-600 active:scale-95">
+                        <X size={16} />
                       </button>
                     </div>
                   </div>
@@ -352,472 +317,334 @@ const TransactionHistory = ({ sales, fetchData, API_URL, role }) => {
         </div>
       )}
 
-      {/* MAIN TRANSACTION HISTORY */}
-      <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden relative">
-       
-       {/* --- 1. DETAILS & NOTE EDIT MODAL --- */}
-       {isDetailsModalOpen && selectedSale && (
-         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md animation-fade-in relative">
-                <button onClick={() => setDetailsModalOpen(false)} className="absolute top-4 right-4 text-gray-400 hover:text-gray-600"><X size={20}/></button>
-                
-                <h3 className="text-xl font-bold text-gray-800 mb-1">Transaction Details</h3>
-                <p className="text-sm text-gray-500 mb-4">Customer: <span className="font-semibold">{selectedSale.customerName}</span></p>
-                
-                {/* Editable Note Section */}
-                <div className="mb-6">
-                    <label className="text-xs font-bold text-gray-500 uppercase mb-2 block">Note (Edit)</label>
-                    <textarea 
-                        className="w-full border border-gray-200 bg-gray-50 p-3 rounded-xl text-sm focus:ring-2 ring-blue-500 outline-none"
-                        rows="3"
-                        placeholder="Add a note here..."
-                        value={noteText}
-                        onChange={(e) => setNoteText(e.target.value)}
-                    />
-                    <button onClick={handleSaveNote} className="mt-2 text-xs bg-blue-600 text-white px-3 py-1.5 rounded-lg font-bold hover:bg-blue-700 transition-colors">
-                        Save Note
-                    </button>
-                </div>
-
-                {/* Repayment History Section */}
-                <div className="border-t pt-4">
-                    <h4 className="text-sm font-bold text-gray-700 flex items-center gap-2 mb-3">
-                        <Calendar size={16} className="text-green-600"/> Payment History
-                    </h4>
-                    
-                    <div className="bg-gray-50 rounded-xl p-3 max-h-40 overflow-y-auto">
-                        {/* Initial Payment Display */}
-                        {selectedSale.paidAmount > 0 && (!selectedSale.repaymentHistory || selectedSale.repaymentHistory.length === 0) && (
-                             <div className="flex justify-between text-sm py-1 border-b border-gray-100 last:border-0">
-                                <span className="text-gray-500">{selectedSale.date} (Initial)</span>
-                                <span className="font-bold text-green-700">+ Rs. {selectedSale.paidAmount}</span>
-                             </div>
-                        )}
-
-                        {/* Repayment List */}
-                        {selectedSale.repaymentHistory && selectedSale.repaymentHistory.map((rec, idx) => (
-                            <div key={idx} className="flex justify-between text-sm py-2 border-b border-gray-200 last:border-0">
-                                <span className="text-gray-500 font-medium">{rec.date}</span>
-                                <span className="font-bold text-green-700">+ Rs. {rec.amount.toLocaleString()}</span>
-                            </div>
-                        ))}
-
-                        {/* No history fallback */}
-                        {selectedSale.paidAmount === 0 && (!selectedSale.repaymentHistory || selectedSale.repaymentHistory.length === 0) && (
-                            <p className="text-xs text-gray-400 text-center italic">No payments made yet.</p>
-                        )}
-                    </div>
-                </div>
-            </div>
-         </div>
-       )}
-
-       {/* --- 2. ADMIN DIRECT DELETE MODAL --- */}
-       {isAdminDeleteModalOpen && selectedSale && (
-         <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md animation-fade-in border-4 border-red-500">
-                <div className="flex justify-between items-center mb-4">
-                    <h3 className="text-lg font-bold text-red-700 flex items-center gap-2">
-                      <AlertTriangle size={24} className="text-red-600"/>
-                      Delete Transaction
-                    </h3>
-                    <button onClick={() => setAdminDeleteModalOpen(false)} className="text-gray-400 hover:text-gray-600"><X size={20}/></button>
-                </div>
-
-                {/* Warning Banner */}
-                <div className="bg-red-50 border-2 border-red-300 rounded-lg p-3 mb-4">
-                  <p className="text-sm font-bold text-red-800 mb-2">⚠️ IMMEDIATE ACTION - NO UNDO</p>
-                  <p className="text-xs text-red-700">
-                    This will instantly delete the transaction, return stock, and adjust batch totals. This action cannot be reversed.
-                  </p>
-                </div>
-
-                {/* Transaction Info */}
-                <div className="bg-gray-50 rounded-xl p-4 mb-4 border border-gray-200">
-                    <p className="text-sm mb-1"><span className="font-semibold">Customer:</span> {selectedSale.customerName}</p>
-                    <p className="text-sm mb-1"><span className="font-semibold">Date:</span> {selectedSale.date}</p>
-                    <p className="text-sm mb-2"><span className="font-semibold">Amount:</span> Rs. {selectedSale.totalAmount.toLocaleString()}</p>
-                    
-                    <div className="border-t border-gray-300 pt-2 mt-2">
-                      <p className="text-xs font-bold text-gray-600 mb-1">Stock to be returned:</p>
-                      {selectedSale.items.map((item, idx) => (
-                        <div key={idx} className="flex justify-between text-xs text-gray-600">
-                          <span className="capitalize">{item.colorName}</span>
-                          <span className="font-semibold text-green-600">+{item.quantity || item.qty} units</span>
-                        </div>
-                      ))}
-                      <div className="border-t border-gray-300 pt-1 mt-1">
-                        <p className="text-xs font-bold text-gray-700">
-                          Total: {selectedSale.items.reduce((sum, i) => sum + (i.quantity || i.qty || 0), 0)} units will be returned
-                        </p>
-                      </div>
-                    </div>
-                </div>
-
-                {/* Action Buttons */}
-                <div className="flex gap-2">
-                  <button
-                      onClick={() => setAdminDeleteModalOpen(false)}
-                      className="flex-1 bg-gray-200 hover:bg-gray-300 text-gray-700 py-3 rounded-xl font-bold text-base transition-all"
-                  >
-                      Cancel
-                  </button>
-                  <button
-                      onClick={handleAdminDirectDelete}
-                      className="flex-1 bg-red-600 hover:bg-red-700 text-white py-3 rounded-xl font-bold text-base shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2"
-                  >
-                      <Trash2 size={18}/> Delete Now
-                  </button>
-                </div>
-            </div>
-         </div>
-       )}
-
-       {/* --- 3. STAFF DELETION REQUEST MODAL --- */}
-       {isDeletionModalOpen && selectedSale && (
-         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md animation-fade-in">
-                <div className="flex justify-between items-center mb-4">
-                    <h3 className="text-lg font-bold text-amber-800 flex items-center gap-2">
-                      <AlertTriangle size={20} className="text-amber-600"/>
-                      Request Deletion
-                    </h3>
-                    <button onClick={() => setDeletionModalOpen(false)} className="text-gray-400 hover:text-gray-600"><X size={20}/></button>
-                </div>
-
-                {/* Role Badge */}
-                <div className="bg-amber-100 border border-amber-300 rounded-lg p-2 mb-4 flex items-center gap-2">
-                  <Info size={14} className="text-amber-700 flex-shrink-0"/>
-                  <p className="text-xs text-amber-900 font-medium">
-                    As staff, your request requires admin approval before any changes are made.
-                  </p>
-                </div>
-
-                {/* Transaction Info */}
-                <div className="bg-gray-50 rounded-xl p-4 mb-4">
-                    <p className="text-sm mb-1"><span className="font-semibold">Customer:</span> {selectedSale.customerName}</p>
-                    <p className="text-sm mb-1"><span className="font-semibold">Date:</span> {selectedSale.date}</p>
-                    <p className="text-sm mb-2"><span className="font-semibold">Amount:</span> Rs. {selectedSale.totalAmount.toLocaleString()}</p>
-                    
-                    <div className="border-t border-gray-200 pt-2 mt-2">
-                      <p className="text-xs font-bold text-gray-600 mb-1">Items to be returned:</p>
-                      {selectedSale.items.map((item, idx) => (
-                        <div key={idx} className="flex justify-between text-xs text-gray-600">
-                          <span className="capitalize">{item.colorName}</span>
-                          <span className="font-semibold text-green-600">+{item.quantity || item.qty} units</span>
-                        </div>
-                      ))}
-                    </div>
-                </div>
-
-                {/* Warning Message */}
-                <div className="bg-amber-50 border border-amber-300 rounded-lg p-3 mb-4">
-                  <p className="text-xs text-amber-900">
-                    <span className="font-bold">Important:</span> Your request will be sent to the Admin for approval. Stock will only be reversed if approved. This will return {selectedSale.items.reduce((sum, i) => sum + (i.quantity || i.qty || 0), 0)} units back to stock and adjust batch totals.
-                  </p>
-                </div>
-
-                {/* Reason Input */}
-                <div className="mb-4">
-                    <label className="text-sm font-bold text-gray-700 mb-2 block">
-                      Reason for Deletion <span className="text-red-500">*</span>
-                    </label>
-                    <textarea
-                        value={deletionReason}
-                        onChange={(e) => setDeletionReason(e.target.value)}
-                        className="w-full border-2 border-gray-300 p-3 rounded-xl text-sm outline-none focus:ring-2 ring-orange-500 focus:border-orange-500 resize-none"
-                        placeholder="Explain why this transaction should be deleted (minimum 15 characters)..."
-                        rows="3"
-                        maxLength="300"
-                    />
-                    <p className="text-xs text-gray-500 mt-1">
-                      {deletionReason.length}/300 characters
-                    </p>
-                </div>
-
-                {/* Submit Button */}
-                <button
-                    onClick={handleSubmitDeletionRequest}
-                    className="w-full bg-amber-600 hover:bg-amber-700 text-white py-3 rounded-xl font-bold text-base shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2"
-                >
-                    <Trash2 size={18}/> Request Deletion
-                </button>
-            </div>
-         </div>
-       )}
-
-       {/* --- 3. REPAYMENT MODAL --- */}
-       {isRepayModalOpen && selectedSale && (
-         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-sm animation-fade-in">
-                <div className="flex justify-between items-center mb-4">
-                    <h3 className="text-lg font-bold text-gray-800">Add Payment</h3>
-                    <button onClick={() => setRepayModalOpen(false)} className="text-gray-400 hover:text-gray-600"><X size={20}/></button>
-                </div>
-                <div className="bg-blue-50 p-4 rounded-xl mb-4">
-                    <div className="flex justify-between text-sm mb-1"><span className="text-gray-500">Total:</span><span className="font-bold">Rs. {selectedSale.totalAmount}</span></div>
-                    <div className="flex justify-between text-lg font-bold text-red-500 border-t border-blue-100 pt-2 mt-2"><span>Balance Due:</span><span>Rs. {selectedSale.totalAmount - selectedSale.paidAmount}</span></div>
-                </div>
-                <input type="number" value={repayAmount} onChange={e => setRepayAmount(e.target.value)} className="w-full border p-3 rounded-lg text-lg font-bold outline-none focus:ring-2 ring-blue-500 mb-4" placeholder="Amount (Rs)" autoFocus />
-                <button onClick={handleRepaySubmit} className="w-full bg-green-600 hover:bg-green-700 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2"><CheckCircle size={18}/> Confirm Payment</button>
-            </div>
-         </div>
-       )}
-
-       {/* --- HEADER & FILTERS --- */}
-       <div className="p-4 md:p-6 border-b border-gray-100 flex flex-col md:flex-row gap-4 justify-between items-start md:items-center">
-          <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-3">
-                <h3 className="text-xl font-bold text-gray-800">{showBin ? 'Recycle Bin 🗑️' : 'Transaction History'}</h3>
-                <button onClick={() => setShowBin(!showBin)} className={`text-xs px-3 py-1 rounded-full border flex items-center gap-1 font-bold transition-colors ${showBin ? 'bg-gray-800 text-white border-gray-800' : 'bg-white text-gray-500 border-gray-300 hover:bg-gray-100'}`}>
-                    {showBin ? <><FileText size={12}/> View Active</> : <><Trash2 size={12}/> Recycle Bin</>}
-                </button>
-                {/* Staff: Show pending deletion requests count */}
-                {role === 'staff' && myDeletionRequests.filter(r => r.status === 'pending').length > 0 && (
-                  <span className="bg-amber-100 text-amber-700 text-xs font-bold px-2 py-1 rounded-full flex items-center gap-1">
-                    <Clock size={12}/> {myDeletionRequests.filter(r => r.status === 'pending').length} Pending
-                  </span>
-                )}
-              </div>
-              {/* {role !== 'admin' && !showBin && (
-                  <div className="flex items-center gap-1 text-xs text-orange-600 bg-orange-50 px-2 py-1 rounded w-fit"><Info size={12}/><span>Limited View: Last 7 days</span></div>
-              )} */}
+      <div className="overflow-hidden rounded-2xl border border-slate-100 bg-white shadow-card">
+        {/* --- HEADER & FILTERS --- */}
+        <div className="flex flex-col gap-3 border-b border-slate-100 p-4 md:p-6">
+          <div className="flex flex-wrap items-center gap-3">
+            <h3 className="text-xl font-bold text-slate-800">{showBin ? 'Recycle Bin 🗑️' : 'Transactions'}</h3>
+            <button
+              onClick={() => setShowBin(!showBin)}
+              className={`flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-bold transition-colors ${showBin ? 'border-slate-800 bg-slate-800 text-white' : 'border-slate-300 bg-white text-slate-500 hover:bg-slate-100'}`}
+            >
+              {showBin ? <><FileText size={12} /> Active</> : <><Trash2 size={12} /> Bin</>}
+            </button>
+            {role === 'staff' && myDeletionRequests.filter(r => r.status === 'pending').length > 0 && (
+              <span className="flex items-center gap-1 rounded-full bg-amber-100 px-2 py-1 text-xs font-bold text-amber-700">
+                <Clock size={12} /> {myDeletionRequests.filter(r => r.status === 'pending').length} Pending
+              </span>
+            )}
           </div>
-          
-          {!showBin && (
-              <div className="flex flex-wrap gap-2 items-center bg-gray-50 p-2 rounded-lg w-full md:w-auto">
-                <input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} className="text-sm border p-1 rounded w-28" />
-                <span className="text-gray-400">-</span>
-                <input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} className="text-sm border p-1 rounded w-28" />
-                <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="text-sm border p-1 rounded"><option value="All">All</option><option value="Paid">Paid</option><option value="Credit">Credit</option><option value="Partial">Partial</option></select>
-                <button onClick={() => {setStartDate(''); setEndDate(''); setFilterStatus('All')}} className="text-xs text-blue-600 hover:underline">Clear</button>
-              </div>
-          )}
-       </div>
 
-       {/* --- TABLE (DESKTOP ONLY) --- */}
-       <div className="overflow-x-auto hidden md:block">
-        <table className="w-full text-left whitespace-nowrap">
-          <thead className="bg-gray-50 border-b text-sm uppercase text-gray-500">
-            <tr>
-              <th className="p-4">Date</th>
-              <th className="p-4">Customer</th>
-              <th className="p-4">Items</th>
-              <th className="p-4">Total</th>
-              <th className="p-4">Paid</th>
-              <th className="p-4">Balance</th>
-              <th className="p-4">Status</th>
-              {!showBin && <th className="p-4 text-center">Actions</th>} 
-            </tr>
-          </thead>
-          <tbody className="text-sm">
-            {filteredSales.length === 0 ? (
-                <tr><td colSpan="8" className="p-8 text-center text-gray-400">No records found.</td></tr>
-            ) : (
-              filteredSales.map((sale) => {
+          {!showBin && (
+            <div className="flex flex-col gap-2">
+              {/* Search */}
+              <div className="relative">
+                <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={searchName}
+                  onChange={(e) => setSearchName(e.target.value)}
+                  placeholder="Search by customer…"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-brand-400 focus:bg-white focus:ring-4 focus:ring-brand-100"
+                />
+              </div>
+              {/* Date + status filters */}
+              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 p-2">
+                <input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} className="w-32 rounded-lg border border-slate-200 bg-white p-1.5 text-sm" />
+                <span className="text-slate-400">–</span>
+                <input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} className="w-32 rounded-lg border border-slate-200 bg-white p-1.5 text-sm" />
+                <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="rounded-lg border border-slate-200 bg-white p-1.5 text-sm">
+                  <option value="All">All</option>
+                  <option value="Paid">Paid</option>
+                  <option value="Credit">Credit</option>
+                  <option value="Partial">Partial</option>
+                </select>
+                <button onClick={() => { setStartDate(''); setEndDate(''); setFilterStatus('All'); setSearchName(''); }} className="text-xs font-bold text-brand-600 hover:underline">Clear</button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* --- TABLE (DESKTOP ONLY) --- */}
+        <div className="hidden overflow-x-auto md:block">
+          <table className="w-full whitespace-nowrap text-left">
+            <thead className="border-b bg-slate-50 text-sm uppercase text-slate-500">
+              <tr>
+                <th className="p-4">Date</th>
+                <th className="p-4">Customer</th>
+                <th className="p-4">Items</th>
+                <th className="p-4">Total</th>
+                <th className="p-4">Paid</th>
+                <th className="p-4">Balance</th>
+                <th className="p-4">Status</th>
+                {!showBin && <th className="p-4 text-center">Actions</th>}
+              </tr>
+            </thead>
+            <tbody className="text-sm">
+              {filteredSales.length === 0 ? (
+                <tr><td colSpan="8" className="p-8 text-center text-slate-400">No records found.</td></tr>
+              ) : (
+                filteredSales.map((sale) => {
                   const balance = sale.totalAmount - (sale.paidAmount || 0);
                   return (
-                  <tr key={sale._id} className={`border-b hover:bg-gray-50 ${sale.isDeleted ? 'bg-red-50' : ''}`}>
-                      <td className="p-4 text-gray-600">{sale.date}</td>
-                      <td className="p-4 font-medium">{sale.customerName}</td>
-                      <td className="p-4 text-gray-600 max-w-xs truncate" title={sale.items.map(i => `${i.colorName} x${i.quantity || i.qty}`).join(', ')}>{sale.items.map(i => `${i.colorName} x${i.quantity || i.qty}`).join(', ')}</td>
+                    <tr key={sale._id} className={`border-b transition-colors hover:bg-slate-50 ${sale.isDeleted ? 'bg-rose-50' : ''}`}>
+                      <td className="p-4 text-slate-600">{sale.date}</td>
+                      <td className="p-4 font-medium text-slate-800">{sale.customerName}</td>
+                      <td className="max-w-xs truncate p-4 text-slate-600" title={sale.items.map(i => `${i.colorName} x${i.quantity || i.qty}`).join(', ')}>{sale.items.map(i => `${i.colorName} x${i.quantity || i.qty}`).join(', ')}</td>
                       <td className="p-4 font-bold">Rs. {sale.totalAmount.toLocaleString()}</td>
-                      <td className="p-4 text-green-600">Rs. {(sale.paidAmount || 0).toLocaleString()}</td>
-                      <td className="p-4 text-red-500 font-semibold">{balance > 0 ? `Rs. ${balance.toLocaleString()}` : '-'}</td>
+                      <td className="p-4 text-emerald-600">Rs. {(sale.paidAmount || 0).toLocaleString()}</td>
+                      <td className="p-4 font-semibold text-rose-500">{balance > 0 ? `Rs. ${balance.toLocaleString()}` : '-'}</td>
                       <td className="p-4">
-                        <span className={`px-3 py-1 rounded-full text-xs font-semibold ${sale.status === 'Paid' ? 'bg-green-100 text-green-700' : sale.status === 'Credit' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}`}>{sale.status}</span>
+                        <span className={`rounded-full px-3 py-1 text-xs font-semibold ${STATUS_STYLES[sale.status] || 'bg-slate-100 text-slate-600'}`}>{sale.status}</span>
                       </td>
-                      
                       {!showBin && (
-                          <td className="p-4 flex gap-2 justify-center items-center">
-                              {/* ✅ EDIT / DETAILS BUTTON (This opens Note & History) */}
-                              <button 
-                                onClick={() => openDetailsModal(sale)} 
-                                className={`p-2 rounded-lg transition-colors border flex items-center gap-1
-                                    ${sale.note ? 'text-yellow-600 bg-yellow-50 border-yellow-200 hover:bg-yellow-100' : 'text-gray-400 border-gray-200 hover:bg-gray-50'}`}
-                                title="View Details / Edit Note"
-                              >
-                                  <Edit3 size={16}/>
+                        <td className="flex items-center justify-center gap-2 p-4">
+                          <button onClick={() => openDetailsModal(sale)} className={`flex items-center gap-1 rounded-lg border p-2 transition-colors ${sale.note ? 'border-amber-200 bg-amber-50 text-amber-600 hover:bg-amber-100' : 'border-slate-200 text-slate-400 hover:bg-slate-50'}`} title="Details / Note">
+                            <Edit3 size={16} />
+                          </button>
+                          {balance > 0 && (
+                            <button onClick={() => openRepayModal(sale)} className="flex items-center gap-1 rounded-lg border border-brand-100 p-2 text-brand-500 transition-colors hover:bg-brand-50" title="Add Payment">
+                              <Wallet size={16} /> <span className="text-xs font-bold">Pay</span>
+                            </button>
+                          )}
+                          {(role === 'admin' || role === 'staff') && (
+                            hasPendingDeletionRequest(sale._id) ? (
+                              <button disabled className="flex cursor-not-allowed items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 p-2 text-amber-500" title="Pending">
+                                <Clock size={16} /><span className="text-xs font-bold">Pending</span>
                               </button>
-
-                              {/* PAY BUTTON */}
-                              {balance > 0 && (
-                                <button onClick={() => openRepayModal(sale)} className="p-2 text-blue-500 hover:bg-blue-50 rounded-lg transition-colors border border-blue-100 flex items-center gap-1" title="Add Payment">
-                                    <Wallet size={16}/> <span className="text-xs font-bold">Pay</span>
-                                </button>
-                              )}
-
-                              {/* DELETE/REQUEST DELETE BUTTON - Different for Admin vs Staff */}
-                              {(role === 'admin' || role === 'staff') && (
-                                hasPendingDeletionRequest(sale._id) ? (
-                                  <button 
-                                    disabled
-                                    className="p-2 text-amber-500 bg-amber-50 rounded-lg border border-amber-200 cursor-not-allowed flex items-center gap-1"
-                                    title="Deletion request pending"
-                                  >
-                                    <Clock size={16}/><span className="text-xs font-bold">Pending</span>
-                                  </button>
-                                ) : role === 'admin' ? (
-                                  <button 
-                                    onClick={() => openDeletionModal(sale)} 
-                                    className="p-2 text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors shadow-sm"
-                                    title="Delete Transaction (Immediate)"
-                                  >
-                                    <Trash2 size={16}/>
-                                  </button>
-                                ) : (
-                                  <button 
-                                    onClick={() => openDeletionModal(sale)} 
-                                    className="p-2 text-amber-700 hover:bg-amber-50 rounded-lg border-2 border-amber-400 transition-colors"
-                                    title="Request Deletion (Requires Approval)"
-                                  >
-                                    <Trash2 size={16}/>
-                                  </button>
-                                )
-                              )}
-                          </td>
+                            ) : role === 'admin' ? (
+                              <button onClick={() => openDeletionModal(sale)} className="rounded-lg bg-rose-600 p-2 text-white shadow-sm transition-colors hover:bg-rose-700" title="Delete">
+                                <Trash2 size={16} />
+                              </button>
+                            ) : (
+                              <button onClick={() => openDeletionModal(sale)} className="rounded-lg border-2 border-amber-400 p-2 text-amber-700 transition-colors hover:bg-amber-50" title="Request Deletion">
+                                <Trash2 size={16} />
+                              </button>
+                            )
+                          )}
+                        </td>
                       )}
-                  </tr>
+                    </tr>
                   );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
 
-      {/* --- MOBILE CARD VIEW --- */}
-      <div className="block md:hidden p-4 space-y-3">
-        {filteredSales.length === 0 ? (
-          <div className="text-center text-gray-400 py-8">No records found.</div>
-        ) : (
-          filteredSales.map((sale) => {
-            const balance = sale.totalAmount - (sale.paidAmount || 0);
-            const isExpanded = expandedId === sale._id;
-            
-            return (
-              <div 
-                key={sale._id} 
-                className={`bg-white shadow-sm rounded-lg border p-4 transition-all ${sale.isDeleted ? 'bg-red-50 border-red-200' : 'border-gray-200'}`}
-              >
-                {/* CARD SUMMARY (Always Visible) */}
-                <div 
-                  onClick={() => setExpandedId(isExpanded ? null : sale._id)}
-                  className="cursor-pointer"
-                >
-                  <div className="flex justify-between items-start mb-2">
-                    <div>
-                      <h4 className="font-bold text-gray-800 text-base">{sale.customerName}</h4>
-                      <p className="text-xs text-gray-500">{sale.date}</p>
+        {/* --- MOBILE CARD VIEW --- */}
+        <div className="block space-y-2.5 p-3 md:hidden">
+          {filteredSales.length === 0 ? (
+            <div className="py-10 text-center text-slate-400">No records found.</div>
+          ) : (
+            filteredSales.map((sale) => {
+              const balance = sale.totalAmount - (sale.paidAmount || 0);
+              const isExpanded = expandedId === sale._id;
+              return (
+                <div key={sale._id} className={`rounded-2xl border shadow-soft transition-all ${sale.isDeleted ? 'border-rose-200 bg-rose-50' : 'border-slate-100 bg-white'}`}>
+                  <div onClick={() => setExpandedId(isExpanded ? null : sale._id)} className="cursor-pointer p-4">
+                    <div className="mb-2 flex items-start justify-between">
+                      <div className="min-w-0">
+                        <h4 className="truncate text-base font-bold text-slate-800">{sale.customerName}</h4>
+                        <p className="text-xs text-slate-500">{sale.date}</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${STATUS_STYLES[sale.status] || 'bg-slate-100 text-slate-600'}`}>{sale.status}</span>
+                        {isExpanded ? <ChevronUp size={18} className="text-slate-400" /> : <ChevronDown size={18} className="text-slate-400" />}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className={`px-2 py-1 rounded-full text-xs font-semibold ${sale.status === 'Paid' ? 'bg-green-100 text-green-700' : sale.status === 'Credit' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}`}>
-                        {sale.status}
-                      </span>
-                      {isExpanded ? <ChevronUp size={18} className="text-gray-400"/> : <ChevronDown size={18} className="text-gray-400"/>}
-                    </div>
-                  </div>
-                  
-                  <div className="flex justify-between items-center">
-                    <span className="text-sm text-gray-600">Total Amount</span>
-                    <span className="text-lg font-bold text-gray-800">Rs. {sale.totalAmount.toLocaleString()}</span>
-                  </div>
-                </div>
-
-                {/* EXPANDED DETAILS */}
-                {isExpanded && (
-                  <div className="mt-4 pt-4 border-t border-gray-200 space-y-3 animate-fade-in">
-                    {/* Items List */}
-                    <div>
-                      <label className="text-xs font-bold text-gray-500 uppercase block mb-1">Items</label>
-                      <div className="bg-gray-50 rounded-lg p-2 text-sm text-gray-700">
-                        {sale.items.map((item, idx) => (
-                          <div key={idx} className="flex justify-between py-1">
-                            <span className="capitalize">{item.colorName}</span>
-                            <span className="font-semibold">x{item.quantity || item.qty}</span>
-                          </div>
+                    <div className="flex items-center justify-between">
+                      <div className="flex -space-x-1.5">
+                        {sale.items.slice(0, 5).map((item, idx) => (
+                          <span key={idx} className="h-4 w-4 rounded-full ring-2 ring-white" style={{ backgroundColor: getColor(item.colorName) }} />
                         ))}
+                        {sale.items.length > 5 && <span className="flex h-4 items-center pl-2 text-[10px] font-bold text-slate-400">+{sale.items.length - 5}</span>}
                       </div>
+                      <span className="text-lg font-extrabold text-slate-800">Rs. {sale.totalAmount.toLocaleString()}</span>
                     </div>
+                  </div>
 
-                    {/* Payment Info */}
-                    <div className="grid grid-cols-2 gap-3 text-sm">
+                  {isExpanded && (
+                    <div className="space-y-3 border-t border-slate-100 px-4 pb-4 pt-3 animate-fade-in">
                       <div>
-                        <label className="text-xs font-bold text-gray-500 uppercase block">Paid</label>
-                        <span className="text-green-600 font-semibold">Rs. {(sale.paidAmount || 0).toLocaleString()}</span>
-                      </div>
-                      <div>
-                        <label className="text-xs font-bold text-gray-500 uppercase block">Balance</label>
-                        <span className="text-red-500 font-semibold">{balance > 0 ? `Rs. ${balance.toLocaleString()}` : '-'}</span>
-                      </div>
-                    </div>
-
-                    {/* Note Display */}
-                    {sale.note && (
-                      <div>
-                        <label className="text-xs font-bold text-gray-500 uppercase block mb-1">Note</label>
-                        <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-2 text-sm text-gray-700">
-                          {sale.note}
+                        <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Items</label>
+                        <div className="space-y-1 rounded-xl bg-slate-50 p-2.5 text-sm text-slate-700">
+                          {sale.items.map((item, idx) => (
+                            <div key={idx} className="flex items-center justify-between py-0.5">
+                              <span className="flex items-center gap-2 capitalize">
+                                <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: getColor(item.colorName) }} />
+                                {item.colorName}
+                              </span>
+                              <span className="font-semibold">×{item.quantity || item.qty}</span>
+                            </div>
+                          ))}
                         </div>
                       </div>
-                    )}
 
-                    {/* Action Buttons */}
-                    {!showBin && (
-                      <div className="flex gap-2 pt-2">
-                        <button 
-                          onClick={() => openDetailsModal(sale)} 
-                          className={`flex-1 py-2 px-3 rounded-lg text-sm font-semibold transition-colors border flex items-center justify-center gap-1
-                            ${sale.note ? 'text-yellow-600 bg-yellow-50 border-yellow-200' : 'text-gray-600 bg-gray-50 border-gray-200'}`}
-                        >
-                          <Edit3 size={14}/> Details
-                        </button>
-
-                        {balance > 0 && (
-                          <button 
-                            onClick={() => openRepayModal(sale)} 
-                            className="flex-1 py-2 px-3 rounded-lg text-sm font-semibold text-blue-600 bg-blue-50 border border-blue-200 flex items-center justify-center gap-1"
-                          >
-                            <Wallet size={14}/> Pay
-                          </button>
-                        )}
-
-                        {(role === 'admin' || role === 'staff') && (
-                          hasPendingDeletionRequest(sale._id) ? (
-                            <button 
-                              disabled
-                              className="py-2 px-3 rounded-lg text-sm font-semibold text-amber-600 bg-amber-50 border border-amber-200 cursor-not-allowed flex items-center gap-1"
-                              title="Deletion request pending approval"
-                            >
-                              <Clock size={14}/> Pending
-                            </button>
-                          ) : role === 'admin' ? (
-                            <button 
-                              onClick={() => openDeletionModal(sale)} 
-                              className="py-2 px-3 rounded-lg text-sm font-semibold text-white bg-red-600 hover:bg-red-700 border border-red-600 transition-colors flex items-center gap-1 shadow-sm"
-                              title="Delete Transaction (Immediate)"
-                            >
-                              <Trash2 size={14}/> Delete
-                            </button>
-                          ) : (
-                            <button 
-                              onClick={() => openDeletionModal(sale)} 
-                              className="py-2 px-3 rounded-lg text-sm font-semibold text-amber-700 bg-white hover:bg-amber-50 border-2 border-amber-400 transition-colors flex items-center gap-1"
-                              title="Request Deletion (Requires Approval)"
-                            >
-                              <Trash2 size={14}/> Request
-                            </button>
-                          )
-                        )}
+                      <div className="grid grid-cols-2 gap-3 text-sm">
+                        <div className="rounded-xl bg-emerald-50 p-2.5">
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">Paid</label>
+                          <span className="font-bold text-emerald-600">Rs. {(sale.paidAmount || 0).toLocaleString()}</span>
+                        </div>
+                        <div className="rounded-xl bg-rose-50 p-2.5">
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">Balance</label>
+                          <span className="font-bold text-rose-500">{balance > 0 ? `Rs. ${balance.toLocaleString()}` : '-'}</span>
+                        </div>
                       </div>
-                    )}
+
+                      {sale.note && (
+                        <div>
+                          <label className="mb-1 block text-xs font-bold uppercase text-slate-500">Note</label>
+                          <div className="rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-sm text-slate-700">{sale.note}</div>
+                        </div>
+                      )}
+
+                      {!showBin && (
+                        <div className="flex gap-2 pt-1">
+                          <button onClick={() => openDetailsModal(sale)} className={`flex flex-1 items-center justify-center gap-1 rounded-xl border py-2.5 text-sm font-bold transition-colors ${sale.note ? 'border-amber-200 bg-amber-50 text-amber-600' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
+                            <Edit3 size={14} /> Details
+                          </button>
+                          {balance > 0 && (
+                            <button onClick={() => openRepayModal(sale)} className="flex flex-1 items-center justify-center gap-1 rounded-xl border border-brand-200 bg-brand-50 py-2.5 text-sm font-bold text-brand-600 active:scale-95">
+                              <Wallet size={14} /> Pay
+                            </button>
+                          )}
+                          {(role === 'admin' || role === 'staff') && (
+                            hasPendingDeletionRequest(sale._id) ? (
+                              <button disabled className="flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm font-bold text-amber-600">
+                                <Clock size={14} /> Pending
+                              </button>
+                            ) : role === 'admin' ? (
+                              <button onClick={() => openDeletionModal(sale)} className="flex items-center gap-1 rounded-xl bg-rose-600 px-3 py-2.5 text-sm font-bold text-white active:scale-95">
+                                <Trash2 size={14} />
+                              </button>
+                            ) : (
+                              <button onClick={() => openDeletionModal(sale)} className="flex items-center gap-1 rounded-xl border-2 border-amber-400 px-3 py-2.5 text-sm font-bold text-amber-700 active:scale-95">
+                                <Trash2 size={14} />
+                              </button>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* --- DETAILS & NOTE MODAL --- */}
+      {isDetailsModalOpen && selectedSale && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm animate-fade-in" onClick={() => setDetailsModalOpen(false)} />
+          <div className="relative w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl animate-scale-in">
+            <button onClick={() => setDetailsModalOpen(false)} className="absolute right-4 top-4 rounded-full p-1.5 text-slate-400 hover:bg-slate-100"><X size={20} /></button>
+            <h3 className="text-xl font-bold text-slate-800">Transaction Details</h3>
+            <p className="mb-4 text-sm text-slate-500">Customer: <span className="font-semibold">{selectedSale.customerName}</span></p>
+
+            <div className="mb-6">
+              <label className="mb-2 block text-xs font-bold uppercase text-slate-500">Note</label>
+              <textarea className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:bg-white focus:ring-4 focus:ring-brand-100" rows="3" placeholder="Add a note here…" value={noteText} onChange={(e) => setNoteText(e.target.value)} />
+              <button onClick={handleSaveNote} className="mt-2 rounded-xl bg-brand-600 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-brand-700">Save Note</button>
+            </div>
+
+            <div className="border-t border-slate-100 pt-4">
+              <h4 className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-700">
+                <Calendar size={16} className="text-emerald-600" /> Payment History
+              </h4>
+              <div className="max-h-40 overflow-y-auto rounded-xl bg-slate-50 p-3">
+                {selectedSale.paidAmount > 0 && (!selectedSale.repaymentHistory || selectedSale.repaymentHistory.length === 0) && (
+                  <div className="flex justify-between border-b border-slate-100 py-1 text-sm last:border-0">
+                    <span className="text-slate-500">{selectedSale.date} (Initial)</span>
+                    <span className="font-bold text-emerald-700">+ Rs. {selectedSale.paidAmount.toLocaleString()}</span>
                   </div>
                 )}
+                {selectedSale.repaymentHistory && selectedSale.repaymentHistory.map((rec, idx) => (
+                  <div key={idx} className="flex justify-between border-b border-slate-200 py-2 text-sm last:border-0">
+                    <span className="font-medium text-slate-500">{rec.date}</span>
+                    <span className="font-bold text-emerald-700">+ Rs. {rec.amount.toLocaleString()}</span>
+                  </div>
+                ))}
+                {selectedSale.paidAmount === 0 && (!selectedSale.repaymentHistory || selectedSale.repaymentHistory.length === 0) && (
+                  <p className="text-center text-xs italic text-slate-400">No payments made yet.</p>
+                )}
               </div>
-            );
-          })
-        )}
-      </div>
-    </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- STAFF DELETION REQUEST MODAL --- */}
+      {isDeletionModalOpen && selectedSale && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm animate-fade-in" onClick={() => setDeletionModalOpen(false)} />
+          <div className="relative w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl animate-scale-in">
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="flex items-center gap-2 text-lg font-bold text-amber-800">
+                <AlertTriangle size={20} className="text-amber-600" /> Request Deletion
+              </h3>
+              <button onClick={() => setDeletionModalOpen(false)} className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100"><X size={20} /></button>
+            </div>
+
+            <div className="mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-2.5">
+              <Info size={14} className="flex-shrink-0 text-amber-700" />
+              <p className="text-xs font-medium text-amber-900">Your request needs admin approval before any changes are made.</p>
+            </div>
+
+            <div className="mb-4 rounded-xl bg-slate-50 p-4">
+              <p className="mb-1 text-sm"><span className="font-semibold">Customer:</span> {selectedSale.customerName}</p>
+              <p className="mb-1 text-sm"><span className="font-semibold">Date:</span> {selectedSale.date}</p>
+              <p className="mb-2 text-sm"><span className="font-semibold">Amount:</span> Rs. {selectedSale.totalAmount.toLocaleString()}</p>
+              <div className="border-t border-slate-200 pt-2">
+                <p className="mb-1 text-xs font-bold text-slate-600">Items to be returned:</p>
+                {selectedSale.items.map((item, idx) => (
+                  <div key={idx} className="flex justify-between text-xs text-slate-600">
+                    <span className="capitalize">{item.colorName}</span>
+                    <span className="font-semibold text-emerald-600">+{item.quantity || item.qty} units</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="mb-4">
+              <label className="mb-2 block text-sm font-bold text-slate-700">Reason for Deletion <span className="text-rose-500">*</span></label>
+              <textarea
+                value={deletionReason}
+                onChange={(e) => setDeletionReason(e.target.value)}
+                className="w-full resize-none rounded-xl border-2 border-slate-200 p-3 text-sm outline-none focus:border-amber-400 focus:ring-4 focus:ring-amber-100"
+                placeholder="Explain why this transaction should be deleted (min 15 characters)…"
+                rows="3"
+                maxLength="300"
+              />
+              <p className="mt-1 text-xs text-slate-500">{deletionReason.length}/300 characters</p>
+            </div>
+
+            <button onClick={handleSubmitDeletionRequest} className="flex w-full items-center justify-center gap-2 rounded-2xl bg-amber-600 py-3 font-bold text-white shadow-lg transition-all hover:bg-amber-700 active:scale-95">
+              <Trash2 size={18} /> Request Deletion
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* --- REPAYMENT MODAL --- */}
+      {isRepayModalOpen && selectedSale && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm animate-fade-in" onClick={() => setRepayModalOpen(false)} />
+          <div className="relative w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl animate-scale-in">
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-lg font-bold text-slate-800">Add Payment</h3>
+              <button onClick={() => setRepayModalOpen(false)} className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100"><X size={20} /></button>
+            </div>
+            <div className="mb-4 rounded-2xl bg-brand-50 p-4">
+              <div className="mb-1 flex justify-between text-sm"><span className="text-slate-500">Total:</span><span className="font-bold">Rs. {selectedSale.totalAmount.toLocaleString()}</span></div>
+              <div className="flex justify-between border-t border-brand-100 pt-2 text-lg font-bold text-rose-500"><span>Balance Due:</span><span>Rs. {(selectedSale.totalAmount - selectedSale.paidAmount).toLocaleString()}</span></div>
+            </div>
+            <input type="number" value={repayAmount} onChange={e => setRepayAmount(e.target.value)} className="mb-4 w-full rounded-xl border-2 border-slate-200 p-3 text-lg font-bold outline-none focus:border-brand-400 focus:ring-4 focus:ring-brand-100" placeholder="Amount (Rs)" autoFocus inputMode="decimal" />
+            <button onClick={handleRepaySubmit} className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 py-3 font-bold text-white transition-all hover:bg-emerald-700 active:scale-95"><CheckCircle size={18} /> Confirm Payment</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
